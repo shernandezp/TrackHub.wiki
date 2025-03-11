@@ -1,4 +1,4 @@
-<img width="436" alt="image" src="https://github.com/user-attachments/assets/8795b3e2-ab44-4c10-9a64-009ad0cbe532" />
+<img width="511" alt="image" src="https://github.com/user-attachments/assets/accebb29-dc65-4b0e-8cbe-749e0a73a4e8" />
 
 [Authorization Code Flow with Proof Key for Code Exchange (PKCE)](https://auth0.com/docs/get-started/authentication-and-authorization-flow/authorization-code-flow-with-pkce)
 
