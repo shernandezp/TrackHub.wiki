@@ -1,4 +1,6 @@
-![image](https://github.com/user-attachments/assets/abee17a1-4f87-4dd3-b4f3-9f3146db8698)
+TrackHub ensures secure and seamless integration across its ecosystem by implementing the Proof of Key Code Exchange (PKCE) from OpenIddict as the authorization method for both front-end and back-end services. Built with React.js, the front end delivers a responsive user experience, while the back-end services intelligently leverage GraphQL and REST to address specific integration needs, delivering flexibility and performance.
+
+![image](https://github.com/user-attachments/assets/a046ac4b-0d15-482c-9375-7f323e424b4c)
 
 [Authorization Code Flow with Proof Key for Code Exchange (PKCE)](https://auth0.com/docs/get-started/authentication-and-authorization-flow/authorization-code-flow-with-pkce)
 
