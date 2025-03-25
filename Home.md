@@ -1,3 +1,3 @@
 TrackHub integrates with the web services of various GPS Tracking Platforms, retrieves real-time and historical positioning data, and consolidates it into a single, user-friendly interface. This allows users to monitor multiple tracking systems in one place, simplifying fleet management and location tracking.
 
-![image](https://github.com/user-attachments/assets/5f41271c-633e-4180-b3bd-08849943ec92)
+<img width="510" alt="image" src="https://github.com/user-attachments/assets/a36cc1e6-47c2-4a2a-a9fd-c4f29d859570" />
