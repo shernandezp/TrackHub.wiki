@@ -11,7 +11,7 @@ graph LR
     subgraph Providers["GPS Tracking Providers"]
         rest["REST API<br/><i>e.g. Traccar</i>"]
         gql["GraphQL API<br/><i>e.g. Custom</i>"]
-        soap["SOAP / XML<br/><i>e.g. Legacy</i>"]
+        soap["SOAP / XML<br/><i>e.g. enterprise providers</i>"]
         ws["WebSocket<br/><i>e.g. Real-time</i>"]
         trpc["tRPC / gRPC<br/><i>e.g. Modern</i>"]
     end
