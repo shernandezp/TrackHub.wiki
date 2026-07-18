@@ -77,6 +77,7 @@ graph TB
         mgr["Manager API<br/><i>GraphQL</i>"]
         rtr["Router API<br/><i>GraphQL</i>"]
         geo["Geofencing API<br/><i>GraphQL</i>"]
+        tele["Telemetry API<br/><i>GraphQL</i>"]
         rpt["Reporting API<br/><i>REST</i>"]
         trip["TripManagement API<br/><i>GraphQL</i>"]
     end
@@ -91,7 +92,7 @@ graph TB
     end
 
     web --> nginx
-    nginx --> auth & sec & mgr & rtr & geo & rpt
+    nginx --> auth & sec & mgr & rtr & geo & tele & rpt
 
     auth --> db1
     sec --> db1
@@ -101,8 +102,10 @@ graph TB
     rtr -->|GraphQL| mgr
     rtr -->|GraphQL| geo
     geo --> db2
+    tele --> db2
     rpt -->|GraphQL| rtr
     rpt -->|GraphQL| geo
+    rpt -->|GraphQL| tele
     trip -->|GraphQL| geo
     sync -->|GraphQL| rtr
 ```
@@ -113,13 +116,14 @@ graph TB
 
 | Service | Technology | Protocol | Database | Purpose |
 |---------|-----------|----------|----------|---------|
-| **TrackHub** (Frontend) | React.js, MUI | — | — | Web UI with maps, dashboards, reports |
+| **TrackHub** (Frontend) | React 19 + TypeScript, Vite, MUI | — | — | Web UI with maps, dashboards, reports, in-app contextual help (EN/ES) |
 | **AuthorityServer** | .NET 10, OpenIddict | OAuth 2.0 | TrackHubSecurity | Identity provider, PKCE authorization |
 | **Security** | .NET 10, HotChocolate | GraphQL | TrackHubSecurity | Users, roles, policies, permissions |
 | **Manager** | .NET 10, HotChocolate | GraphQL | TrackHub | Accounts, transporters, devices, operators |
 | **Router** | .NET 10, HotChocolate | GraphQL | — | Multi-protocol GPS provider integration |
+| **Telemetry** | .NET 10, HotChocolate | GraphQL | TrackHub | Position storage & history (live-map hot path), retention purge |
 | **Geofencing** | .NET 10, HotChocolate | GraphQL | TrackHub | Geofence CRUD (polygons + circles), spatial queries, visit events, alert emission to Manager, dwell evaluator |
-| **Reporting** | .NET 10 Minimal APIs | REST | — | Excel report generation |
+| **Reporting** | .NET 10 Minimal APIs | REST | — | Excel + PDF report generation (governed catalog) |
 | **TripManagement** | .NET 10, HotChocolate | GraphQL | — | Trip analysis and management |
 | **SyncWorker** | .NET 10 Worker | — | — | Background position synchronization |
 
@@ -143,7 +147,9 @@ All backend services depend on **TrackHubCommon**, a shared NuGet package that p
 - **Multi-provider integration** — Connect any number of GPS providers simultaneously
 - **Real-time tracking** — Live map with device positions, speed, and status
 - **Geofencing** — Create and manage geofences with automatic event detection
-- **Reporting** — Position history, geofence events, and mileage reports (Excel export)
+- **Reporting** — Governed report catalog (operations, GPS, documents, administration) with preview, Excel, and PDF export
+- **Alerts & notifications** — Alert events with in-app, email, webhook, and WhatsApp notification rules
+- **In-app contextual help** — Help button / F1 on every screen, searchable bilingual (EN/ES) topic index shipped with each release
 - **Multi-tenant** — Full account isolation with hierarchical roles and policies
 - **PKCE authentication** — Secure OAuth 2.0 authorization for web and mobile clients
 - **Role-based access control** — Fine-grained permissions per resource and action

@@ -1,6 +1,6 @@
 # Technology
 
-TrackHub ensures secure and seamless integration across its ecosystem by implementing the **Authorization Code Flow with Proof Key for Code Exchange (PKCE)** via [OpenIddict](https://documentation.openiddict.com/) as the authorization method for both frontend and backend services. Built with **React.js**, the frontend delivers a responsive user experience, while the backend services leverage **GraphQL** (via [HotChocolate](https://chillicream.com/docs/hotchocolate)) and **REST Minimal APIs** to address specific integration needs.
+TrackHub ensures secure and seamless integration across its ecosystem by implementing the **Authorization Code Flow with Proof Key for Code Exchange (PKCE)** via [OpenIddict](https://documentation.openiddict.com/) as the authorization method for both frontend and backend services. Built with **React 19 + TypeScript** on **Vite**, the frontend delivers a responsive user experience, while the backend services leverage **GraphQL** (via [HotChocolate](https://chillicream.com/docs/hotchocolate)) and **REST Minimal APIs** to address specific integration needs.
 
 ---
 
@@ -9,15 +9,17 @@ TrackHub ensures secure and seamless integration across its ecosystem by impleme
 ```mermaid
 graph TB
     subgraph Frontend["Frontend Layer"]
-        react["React.js 18+"]
+        react["React 19 + TypeScript"]
+        vite["Vite + Vitest"]
         mui["Material UI (MUI)"]
         maps["Leaflet / Google Maps"]
-        apollo["GraphQL Client"]
+        tanstack["TanStack Query"]
+        apollo["GraphQL Client<br/><i>codegen'd documents</i>"]
     end
 
     subgraph Auth["Authentication"]
         pkce["OAuth 2.0 + PKCE"]
-        oiddict["OpenIddict 4.x"]
+        oiddict["OpenIddict"]
         jwt["JWT Bearer Tokens"]
     end
 
@@ -41,7 +43,7 @@ graph TB
         polly["Polly (Resilience)"]
     end
 
-    react --> apollo --> hc
+    react --> tanstack --> apollo --> hc
     react --> pkce --> oiddict
     oiddict --> jwt --> hc & minapi
     hc --> cqrs --> ef --> pg
@@ -117,20 +119,25 @@ graph TB
 
         subgraph Pages["Pages"]
             dash["Dashboard<br/><i>Live Map + Positions</i>"]
-            reports["Reports<br/><i>Excel Export</i>"]
-            geofence["Geofence Manager<br/><i>Draw + Monitor</i>"]
-            admin["Administration<br/><i>Users, Groups, Operators</i>"]
+            reports["Reports<br/><i>Preview + Excel/PDF Export</i>"]
+            geofence["Geofence Manager<br/><i>Polygons + Circles</i>"]
+            admin["Account Management<br/><i>Users, Units, Documents, Alerts</i>"]
+            sysadmin["System Administration<br/><i>Accounts, Clients, Features</i>"]
+            gps["GPS Integration<br/><i>Operators, Sync, Health</i>"]
             profile["Profile<br/><i>Settings</i>"]
         end
 
+        help["Contextual Help<br/><i>Help button / F1, EN+ES topics</i>"]
+
         subgraph Services["API Services"]
-            gql_client["GraphQL Client<br/><i>Manager, Security,<br/>Router, Geofencing</i>"]
-            rest_client["REST Client<br/><i>Reporting</i>"]
+            gql_client["GraphQL Client<br/><i>Manager, Security, Router,<br/>Geofencing, Telemetry</i>"]
+            rest_client["REST Client<br/><i>Reporting, Documents</i>"]
         end
     end
 
     router --> Pages
     Pages --> Services
+    Pages --- help
     auth_mod -->|Bearer Token| Services
 
     gql_client -->|"GraphQL over HTTPS"| backend["Backend Services"]
@@ -140,11 +147,17 @@ graph TB
 ### Frontend Security Hardening
 
 - **Token refresh mutex** — Prevents race conditions during concurrent token refresh
-- **GraphQL injection prevention** — Input sanitization via `formatValue`
+- **GraphQL injection prevention** — Values travel as GraphQL variables only (no string interpolation of user input)
+- **Schema-checked operations** — Every GraphQL document is validated by codegen against the producers' exported SDLs; drift is a compile error
 - **Error Boundary** — React component-level error handling
 - **Notification system** — MUI Snackbar replaces raw `alert()` calls
 - **Security headers** — `X-Content-Type-Options`, `X-Frame-Options`
-- **Request timeout** — 30-second Axios timeout on all requests
+- **Request timeout** — 30-second Axios timeout on all requests (60 s for file transfers)
+- **Help content rendering** — Markdown rendered with raw HTML disabled at both authoring (build validation) and rendering (`skipHtml`) layers
+
+### In-App Help & User Documentation
+
+User documentation ships **inside the portal build**: one Markdown topic per screen/feature per language under `TrackHub/public/help/{en,es}/`, with YAML frontmatter mapping topics to route keys. A build-time tool (`scripts/build-help.mjs`) validates the content (language parity, screen coverage against `routes.tsx` in both directions, internal `topic:` links, no raw HTML) and generates a `manifest.json` consumed by the Help modal (Help button / F1 on every screen: contextual topic, browsable index, client-side search). See the **[User Guide](User-Guide)** page.
 
 ---
 

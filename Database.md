@@ -158,6 +158,11 @@ erDiagram
         string Description
         short GeofenceTypeId
         geometry Geom
+        geometry CircleCenter
+        double CircleRadiusMeters
+        bool AlertOnEntry
+        bool AlertOnExit
+        int DwellThresholdMinutes
         uuid AccountId FK
     }
 
@@ -165,8 +170,10 @@ erDiagram
         uuid GeofenceEventId PK
         uuid TransporterId FK
         uuid GeofenceId FK
+        uuid AccountId
         datetime DatetimeIn
         datetime DatetimeOut
+        datetime DwellAlertedAt
         double Latitude
         double Longitude
     }
