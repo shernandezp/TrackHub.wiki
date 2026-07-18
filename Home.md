@@ -12,13 +12,7 @@
 
 ### 👤 User Guide (non-technical)
 
-| Page | Description |
-|------|-------------|
-| **[User Guide index](user-guide/README.md)** | Step-by-step guides for operators, managers, and administrators — 🇪🇸 [en español](user-guide/es/README.md) |
-| [Getting started](user-guide/00-getting-started.md) · [Roles & permissions](user-guide/01-roles-and-permissions.md) · [Glossary](user-guide/02-glossary.md) | The basics |
-| [Live map](user-guide/10-live-map-and-dashboard.md) · [Trips & replay](user-guide/11-trips-and-replay.md) · [Geofences](user-guide/12-geofences.md) · [Reports](user-guide/13-reports.md) · [Alerts](user-guide/14-alerts-and-notifications.md) | Day-to-day operation |
-| [Account management](user-guide/20-management.md) · [System administration](user-guide/21-system-administration.md) · [GPS integration](user-guide/22-gps-integration.md) | Administration |
-| [Troubleshooting](user-guide/30-troubleshooting.md) | When something goes wrong |
+User documentation lives **in the app**: click the Help button (or press F1) on any TrackHub screen for contextual help, a browsable topic index, and search — in English and Spanish. See **[User Guide](User-Guide)** for details.
 
 ---
 
@@ -124,7 +118,7 @@ graph TB
 | **Security** | .NET 10, HotChocolate | GraphQL | TrackHubSecurity | Users, roles, policies, permissions |
 | **Manager** | .NET 10, HotChocolate | GraphQL | TrackHub | Accounts, transporters, devices, operators |
 | **Router** | .NET 10, HotChocolate | GraphQL | — | Multi-protocol GPS provider integration |
-| **Geofencing** | .NET 10, HotChocolate | GraphQL | TrackHub | Geofence CRUD, spatial queries, events |
+| **Geofencing** | .NET 10, HotChocolate | GraphQL | TrackHub | Geofence CRUD (polygons + circles), spatial queries, visit events, alert emission to Manager, dwell evaluator |
 | **Reporting** | .NET 10 Minimal APIs | REST | — | Excel report generation |
 | **TripManagement** | .NET 10, HotChocolate | GraphQL | — | Trip analysis and management |
 | **SyncWorker** | .NET 10 Worker | — | — | Background position synchronization |
