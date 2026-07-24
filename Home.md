@@ -1,22 +1,49 @@
 # TrackHub
 
+TrackHub is an enterprise **GPS asset-tracking integration platform**. It connects to the web services of multiple GPS tracking providers, retrieves real-time and historical positioning data, and consolidates it into a single, user-friendly interface — so a fleet spread across several tracking vendors is monitored in one place.
+
+**This wiki is the complete technical documentation for the platform.** Repository `README` files carry only an overview, setup instructions and repo-specific gotchas; everything architectural lives here. End-user documentation is not here either — it ships inside the portal (see [User Guide](User-Guide)).
+
+---
+
 ## 📖 Wiki Index
+
+### Platform
 
 | Page | Description |
 |------|-------------|
-| **[Home](Home)** | Platform overview, architecture, and service inventory |
-| **[Router](Router)** | Multi-protocol GPS provider integration and data sync flow |
-| **[Technology](Technology)** | Tech stack, PKCE authentication flow, and Clean Architecture |
-| **[Database](Database)** | PostgreSQL schema, ER diagrams, and multi-tenant isolation |
-| **[User Permissions Overview](User-Permissions-Overview)** | RBAC + Policy model, permissions matrix by screen |
+| **[Architecture](Architecture)** | Clean Architecture layers, CQRS mediator pipeline, composition root, tenant scoping, exception handling |
+| **[Technology](Technology)** | Tech stack and versions, PKCE authentication flow, OAuth clients and endpoints |
+| **[Inter-Service Communication](Inter-Service-Communication)** | GraphQL service-to-service calls, caller vs service identity, resilience, batched reads |
+| **[Database](Database)** | PostgreSQL databases, schema ownership, ER diagrams, migration ownership, conventions |
+| **[Security and Identity](Security-and-Identity)** | AuthorityServer + Security API, principal types, token claims, service-client provisioning |
+| **[User Permissions Overview](User-Permissions-Overview)** | RBAC + policy model, resources, actions, permission matrix by screen |
+
+### Services
+
+| Page | Description |
+|------|-------------|
+| **[Manager](Manager)** | Master data, accounts and features, documents, workforce, alerts and notifications, background jobs |
+| **[Telemetry](Telemetry)** | Latest-position projection, position history, operator sync runs and health checks, retention |
+| **[Router](Router)** | Multi-protocol GPS provider integration, sync pipeline, provider capabilities |
+| **[Adding a Provider](Adding-a-Provider)** | Step-by-step guide for integrating a new GPS provider |
+| **[Geofencing](Geofencing)** | Geofence CRUD (polygons and circles), visit detection, dwell evaluation, alert emission |
+| **[Trip Management](Trip-Management)** | Trips, stops, deliveries, route plans and corridors, tolls, proof of delivery, public tracking |
+| **[Reporting](Reporting)** | Governed report catalog, dataset model, Excel and PDF rendering, limits |
+| **[Common Library](Common-Library)** | What `TrackHubCommon` ships, and how the shared packages are versioned |
+| **[Frontend](Frontend)** | React portal architecture, data-access layering, codegen, i18n, contextual help, status page |
+
+### Engineering
+
+| Page | Description |
+|------|-------------|
+| **[Deployment and Operations](Deployment-and-Operations)** | Topology, ports and routes, configuration keys, migrations, health and status, background job catalog |
+| **[Testing Strategy](Testing-Strategy)** | Unit, contract and smoke test layers and what each one guarantees |
+| **[Coding Standards](Coding-Standards)** | Dependency rules, required and forbidden patterns, new-feature checklist |
 
 ### 👤 User Guide (non-technical)
 
 User documentation lives **in the app**: click the Help button (or press F1) on any TrackHub screen for contextual help, a browsable topic index, and search — in English and Spanish. See **[User Guide](User-Guide)** for details.
-
----
-
-TrackHub is an enterprise **GPS asset-tracking integration platform**that connects to the web services of multiple GPS Tracking Providers, retrieves real-time and historical positioning data, and consolidates it into a single, user-friendly interface. This allows users to monitor multiple tracking systems in one place, simplifying fleet management and location tracking.
 
 ---
 
@@ -59,12 +86,12 @@ TrackHub abstracts the complexity of each provider's unique API into a **standar
 
 ## Architecture
 
-TrackHub follows a **microservices architecture** built on .NET 10 and React.js, with each service owning a specific domain. All backend services communicate via **GraphQL**, while the Reporting service exposes a **REST Minimal API** for file downloads.
+TrackHub is a **microservices platform** built on .NET 10 and React 19, with each service owning a specific domain. Services communicate over **GraphQL**; the Reporting service exposes a **REST Minimal API** for file downloads. See [Architecture](Architecture) for the internal layering of each service and [Inter-Service Communication](Inter-Service-Communication) for how they call each other.
 
 ```mermaid
 graph TB
     subgraph Frontend["Frontend"]
-        web["TrackHub Web<br/><i>React.js</i>"]
+        web["TrackHub Web<br/><i>React 19 + TypeScript</i>"]
     end
 
     subgraph Gateway["Nginx Reverse Proxy"]
@@ -92,21 +119,30 @@ graph TB
     end
 
     web --> nginx
-    nginx --> auth & sec & mgr & rtr & geo & tele & rpt
+    nginx --> auth & sec & mgr & rtr & geo & tele & rpt & trip
 
     auth --> db1
     sec --> db1
     sec -->|GraphQL| mgr
     mgr --> db2
     mgr -->|GraphQL| sec
+    mgr -->|GraphQL| rtr
     rtr -->|GraphQL| mgr
+    rtr -->|GraphQL| tele
     rtr -->|GraphQL| geo
+    rtr -->|GraphQL| trip
     geo --> db2
+    geo -->|GraphQL| mgr
     tele --> db2
+    rpt -->|GraphQL| mgr
     rpt -->|GraphQL| rtr
     rpt -->|GraphQL| geo
     rpt -->|GraphQL| tele
-    trip -->|GraphQL| geo
+    rpt -->|GraphQL| trip
+    trip --> db2
+    trip -->|GraphQL| mgr
+    trip -->|GraphQL| tele
+    trip -->|REST| ors["OpenRouteService<br/><i>External</i>"]
     sync -->|GraphQL| rtr
 ```
 
@@ -116,40 +152,39 @@ graph TB
 
 | Service | Technology | Protocol | Database | Purpose |
 |---------|-----------|----------|----------|---------|
-| **TrackHub** (Frontend) | React 19 + TypeScript, Vite, MUI | — | — | Web UI with maps, dashboards, reports, in-app contextual help (EN/ES) |
-| **AuthorityServer** | .NET 10, OpenIddict | OAuth 2.0 | TrackHubSecurity | Identity provider, PKCE authorization |
-| **Security** | .NET 10, HotChocolate | GraphQL | TrackHubSecurity | Users, roles, policies, permissions |
-| **Manager** | .NET 10, HotChocolate | GraphQL | TrackHub | Accounts, transporters, devices, operators |
-| **Router** | .NET 10, HotChocolate | GraphQL | — | Multi-protocol GPS provider integration |
-| **Telemetry** | .NET 10, HotChocolate | GraphQL | TrackHub | Position storage & history (live-map hot path), retention purge |
-| **Geofencing** | .NET 10, HotChocolate | GraphQL | TrackHub | Geofence CRUD (polygons + circles), spatial queries, visit events, alert emission to Manager, dwell evaluator |
-| **Reporting** | .NET 10 Minimal APIs | REST | — | Excel + PDF report generation (governed catalog) |
-| **TripManagement** | .NET 10, HotChocolate | GraphQL | — | Trip analysis and management |
-| **SyncWorker** | .NET 10 Worker | — | — | Background position synchronization |
+| **TrackHub** (Frontend) | React 19 + TypeScript, Vite, MUI | — | — | Web portal: live map, dashboards, reports, administration, in-app contextual help (EN/ES) |
+| **AuthorityServer** | .NET 10, OpenIddict | OAuth 2.0 / OIDC | TrackHubSecurity | Identity provider: PKCE authorization, client credentials, token issue/refresh/revoke |
+| **Security** | .NET 10, HotChocolate | GraphQL | TrackHubSecurity | Users, roles, policies, resource/action permissions, service-client allowlist |
+| **Manager** | .NET 10, HotChocolate | GraphQL + REST | TrackHub (`app`, `map`, `telemetry`) | Master data, accounts and features, documents, workforce, alerts and notifications, announcements |
+| **Router** | .NET 10, HotChocolate | GraphQL + REST | — | Multi-protocol GPS provider integration and synchronization dispatch |
+| **Telemetry** | .NET 10, HotChocolate | GraphQL | TrackHub (`telemetry`) | Position storage and history, operator sync runs and health checks, retention purge |
+| **Geofencing** | .NET 10, HotChocolate | GraphQL | TrackHub (`geofencing`) | Geofence CRUD, spatial detection, visit events, dwell evaluation, alert emission |
+| **Reporting** | .NET 10, Minimal APIs | REST | — | Governed report catalog: preview, Excel and PDF generation |
+| **TripManagement** | .NET 10, HotChocolate | GraphQL + REST | TrackHub (`trip`) | Trip planning and execution, route corridors, tolls, proof of delivery, public tracking links |
+| **SyncWorker** | .NET 10 Generic Host | — | — | Background position and device synchronization (built from the Router repository) |
+| **TrackHubMobile** | .NET MAUI | — | — | Driver/operator mobile application (work in progress) |
+
+The Router and Reporting services hold **no database of their own** — they compose data from the services that own it.
 
 ---
 
 ## Shared Library
 
-All backend services depend on **TrackHubCommon**, a shared NuGet package that provides:
-
-- Custom CQRS mediator pipeline (commands, queries, behaviors)
-- OpenIddict JWT configuration
-- GraphQL client helpers with Polly resilience (retry + circuit breaker)
-- Authorization behavior with resource/action attribute checking
-- Logging, validation, caching, and rate-limiting behaviors
-- Domain event infrastructure
+All backend services depend on **TrackHubCommon**, distributed as local NuGet packages. It provides the custom CQRS mediator and its behavior pipeline, OpenIddict JWT configuration, the GraphQL client factory, authorization and tenant-scope enforcement, domain-event infrastructure, and the cross-service constant catalogs (resources, actions, feature keys, schema and table names). See [Common Library](Common-Library).
 
 ---
 
 ## Key Features
 
-- **Multi-provider integration** — Connect any number of GPS providers simultaneously
-- **Real-time tracking** — Live map with device positions, speed, and status
-- **Geofencing** — Create and manage geofences with automatic event detection
-- **Reporting** — Governed report catalog (operations, GPS, documents, administration) with preview, Excel, and PDF export
-- **Alerts & notifications** — Alert events with in-app, email, webhook, and WhatsApp notification rules
+- **Multi-provider integration** — connect any number of GPS providers simultaneously; nine are implemented
+- **Real-time tracking** — live map with device positions, speed, address and status
+- **Geofencing** — polygon and circle zones with entry, exit and dwell detection
+- **Trip management** — multi-stop routes with corridors and toll estimates, real-time deviation detection, proof of delivery, and shareable read-only tracking links
+- **Reporting** — a governed catalog of 30 reports across Operations, GPS, Documents, Workforce, Trips and Administration, with preview, Excel and PDF export
+- **Alerts and notifications** — alert events with in-app, email, webhook and WhatsApp delivery rules, throttling and digests
+- **Document management** — versioned uploads with virus scanning, signatures, sharing and expiration alerts
+- **Workforce** — driver registry, qualifications with expiration scanning, and transporter assignment history
 - **In-app contextual help** — Help button / F1 on every screen, searchable bilingual (EN/ES) topic index shipped with each release
-- **Multi-tenant** — Full account isolation with hierarchical roles and policies
-- **PKCE authentication** — Secure OAuth 2.0 authorization for web and mobile clients
-- **Role-based access control** — Fine-grained permissions per resource and action
+- **Public status page** — `/status` renders without signing in, reporting per-service health and platform announcements
+- **Multi-tenant** — account isolation enforced centrally in the request pipeline, with hierarchical roles and policies
+- **PKCE authentication** — OAuth 2.0 authorization code flow with PKCE for web, mobile and driver clients

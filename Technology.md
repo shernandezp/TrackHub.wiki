@@ -1,6 +1,8 @@
 # Technology
 
-TrackHub ensures secure and seamless integration across its ecosystem by implementing the **Authorization Code Flow with Proof Key for Code Exchange (PKCE)** via [OpenIddict](https://documentation.openiddict.com/) as the authorization method for both frontend and backend services. Built with **React 19 + TypeScript** on **Vite**, the frontend delivers a responsive user experience, while the backend services leverage **GraphQL** (via [HotChocolate](https://chillicream.com/docs/hotchocolate)) and **REST Minimal APIs** to address specific integration needs.
+TrackHub is built on **.NET 10** and **React 19 + TypeScript**. Backend services expose **GraphQL** (via [HotChocolate](https://chillicream.com/docs/hotchocolate)) with **REST Minimal APIs** where file transfer or anonymous access is required. Authentication is the **Authorization Code Flow with PKCE** via [OpenIddict](https://documentation.openiddict.com/), for both browser and mobile clients.
+
+Related pages: [Architecture](Architecture) · [Security and Identity](Security-and-Identity) · [Frontend](Frontend)
 
 ---
 
@@ -9,12 +11,12 @@ TrackHub ensures secure and seamless integration across its ecosystem by impleme
 ```mermaid
 graph TB
     subgraph Frontend["Frontend Layer"]
-        react["React 19 + TypeScript"]
-        vite["Vite + Vitest"]
+        react["React 19 + TypeScript 7"]
+        vite["Vite 8 + Vitest 4"]
         mui["Material UI (MUI)"]
         maps["Leaflet / Google Maps"]
         tanstack["TanStack Query"]
-        apollo["GraphQL Client<br/><i>codegen'd documents</i>"]
+        codegen["graphql-codegen<br/><i>typed documents</i>"]
     end
 
     subgraph Auth["Authentication"]
@@ -25,7 +27,7 @@ graph TB
 
     subgraph Backend["Backend Services"]
         dotnet[".NET 10"]
-        hc["HotChocolate (GraphQL)"]
+        hc["HotChocolate 16 (GraphQL)"]
         minapi["Minimal APIs (REST)"]
         cqrs["Custom CQRS Mediator"]
         fv["FluentValidation"]
@@ -34,7 +36,7 @@ graph TB
     subgraph Data["Data Layer"]
         pg["PostgreSQL 14+"]
         postgis["PostGIS Extension"]
-        ef["Entity Framework Core"]
+        ef["EF Core 10"]
     end
 
     subgraph Infra["Infrastructure"]
@@ -43,7 +45,7 @@ graph TB
         polly["Polly (Resilience)"]
     end
 
-    react --> tanstack --> apollo --> hc
+    react --> tanstack --> codegen --> hc
     react --> pkce --> oiddict
     oiddict --> jwt --> hc & minapi
     hc --> cqrs --> ef --> pg
@@ -51,11 +53,24 @@ graph TB
     pg --- postgis
 ```
 
+### Versions
+
+| Component | Version | Notes |
+|---|---|---|
+| .NET / ASP.NET Core / EF Core | **10.0** | Across every repository, including `tools/Tools.McpExtractor` |
+| HotChocolate | **16.5** | Every GraphQL service |
+| PostgreSQL | **14+** | PostGIS required for the `geofencing` and `trip` schemas |
+| React | **19** | |
+| TypeScript | **7** | `strict`; `tsc` is the TypeScript lint gate |
+| Vite / Vitest | **8** / **4** | Rolldown-based Vite; react-scripts/CRA has been removed |
+
+The project convention is **prefer latest**: a newly introduced component is never pinned back. If a tool lags (as `typescript-eslint` currently does for TypeScript 7), scope or disable that tool rather than downgrading the stack. When bumping the shared stack, remember that `Tools.McpExtractor` pins EF Core directly and must move with it.
+
 ---
 
 ## Authentication Flow (PKCE)
 
-TrackHub uses the **Authorization Code Flow with PKCE** for all public clients (web and mobile). This eliminates the need to store client secrets in the browser while maintaining security through a cryptographic code verifier.
+TrackHub uses the **Authorization Code Flow with PKCE** for all public clients (web, mobile and driver mobile). This removes the need to store a client secret in the browser while keeping the exchange secure through a cryptographic code verifier.
 
 ```mermaid
 sequenceDiagram
@@ -91,113 +106,68 @@ sequenceDiagram
 
 ### OAuth Clients
 
-| Client | Type | Scope | Usage |
-|--------|------|-------|-------|
-| `web_client` | Public | `web_scope` | Web browser application |
-| `mobile_client` | Public | `mobile_scope` | Mobile application |
-| `sync_worker_client` | Confidential | `service_scope` | Backend service-to-service |
+| Client | Type | Grants | Scope | Usage |
+|--------|------|--------|-------|-------|
+| `web_client` | Public | authorization_code, refresh_token | `web_scope` | React web portal |
+| `mobile_client` | Public | authorization_code, refresh_token | `mobile_scope` | Mobile application |
+| `driver_mobile_client` | Public | authorization_code, refresh_token | `driver_mobile_scope` | Driver mobile application |
+| `postman_client` | Public | authorization_code, refresh_token | `web_scope` | API exploration during development |
+| `router_client` | Confidential | client_credentials | `service_scope` | Router service identity |
+| `syncworker_client` | Confidential | client_credentials | `service_scope` | SyncWorker service identity |
+| `security_client` | Confidential | client_credentials | `service_scope` | Security service identity (audit forwarding) |
+| `geofence_client` | Confidential | client_credentials | `service_scope` | Geofencing service identity (alerts, job runs) |
+| `trip_client` | Confidential | client_credentials | `service_scope` | TripManagement service identity |
+
+All four scopes resolve to the same resource — the audience **`trackhub_api`**, which every backend service validates.
+
+Registering a confidential client is only half the work: a service identity also needs rows in `security.service_client_permissions`. See [Security and Identity](Security-and-Identity#service-clients).
 
 ### Key Endpoints
 
 | Endpoint | Purpose |
 |----------|---------|
-| `/Identity/authorize` | Start authorization flow |
-| `/Identity/token` | Exchange code for tokens / refresh tokens |
+| `/Identity/authorize` | Start the authorization flow |
+| `/Identity/token` | Exchange a code for tokens, refresh tokens, or perform a client-credentials grant |
 | `/Identity/revoke` | Revoke a token |
-| `/Identity/logout` | End session |
+| `/Identity/logout` | End the session |
 | `/Identity/.well-known/openid-configuration` | OIDC discovery metadata |
 
----
-
-## Frontend Architecture
-
-```mermaid
-graph TB
-    subgraph App["TrackHub Web (React)"]
-        router["React Router"]
-        auth_mod["OAuth Module<br/><i>PKCE + Token Refresh Mutex</i>"]
-
-        subgraph Pages["Pages"]
-            dash["Dashboard<br/><i>Live Map + Positions</i>"]
-            reports["Reports<br/><i>Preview + Excel/PDF Export</i>"]
-            geofence["Geofence Manager<br/><i>Polygons + Circles</i>"]
-            admin["Account Management<br/><i>Users, Units, Documents, Alerts</i>"]
-            sysadmin["System Administration<br/><i>Accounts, Clients, Features</i>"]
-            gps["GPS Integration<br/><i>Operators, Sync, Health</i>"]
-            profile["Profile<br/><i>Settings</i>"]
-        end
-
-        help["Contextual Help<br/><i>Help button / F1, EN+ES topics</i>"]
-
-        subgraph Services["API Services"]
-            gql_client["GraphQL Client<br/><i>Manager, Security, Router,<br/>Geofencing, Telemetry</i>"]
-            rest_client["REST Client<br/><i>Reporting, Documents</i>"]
-        end
-    end
-
-    router --> Pages
-    Pages --> Services
-    Pages --- help
-    auth_mod -->|Bearer Token| Services
-
-    gql_client -->|"GraphQL over HTTPS"| backend["Backend Services"]
-    rest_client -->|"REST over HTTPS"| reporting["Reporting API"]
-```
-
-### Frontend Security Hardening
-
-- **Token refresh mutex** — Prevents race conditions during concurrent token refresh
-- **GraphQL injection prevention** — Values travel as GraphQL variables only (no string interpolation of user input)
-- **Schema-checked operations** — Every GraphQL document is validated by codegen against the producers' exported SDLs; drift is a compile error
-- **Error Boundary** — React component-level error handling
-- **Notification system** — MUI Snackbar replaces raw `alert()` calls
-- **Security headers** — `X-Content-Type-Options`, `X-Frame-Options`
-- **Request timeout** — 30-second Axios timeout on all requests (60 s for file transfers)
-- **Help content rendering** — Markdown rendered with raw HTML disabled at both authoring (build validation) and rendering (`skipHtml`) layers
-
-### In-App Help & User Documentation
-
-User documentation ships **inside the portal build**: one Markdown topic per screen/feature per language under `TrackHub/public/help/{en,es}/`, with YAML frontmatter mapping topics to route keys. A build-time tool (`scripts/build-help.mjs`) validates the content (language parity, screen coverage against `routes.tsx` in both directions, internal `topic:` links, no raw HTML) and generates a `manifest.json` consumed by the Help modal (Help button / F1 on every screen: contextual topic, browsable index, client-side search). See the **[User Guide](User-Guide)** page.
+Default lifetimes are OpenIddict's: access token 1 hour, refresh token 14 days, authorization code 5 minutes.
 
 ---
 
-## Backend Architecture (Clean Architecture + CQRS)
+## API surfaces
 
-Each backend service follows **Clean Architecture** with four layers:
+| Style | Where | Why |
+|---|---|---|
+| **GraphQL** | Manager, Security, Router, Telemetry, Geofencing, TripManagement | The default for both portal and service-to-service traffic |
+| **REST (Minimal APIs)** | Reporting (all endpoints); Manager (documents, announcements); Router; TripManagement (public tracking) | File upload/download, and anonymous endpoints that must bypass the mediator pipeline |
+| **REST (MVC)** | AuthorityServer | The login UI and OAuth endpoints |
 
-```mermaid
-graph LR
-    subgraph Layers["Dependency Direction →"]
-        web["Web<br/><i>Endpoints</i>"]
-        app["Application<br/><i>Commands / Queries</i>"]
-        domain["Domain<br/><i>Entities / Interfaces</i>"]
-        infra["Infrastructure<br/><i>DB / External APIs</i>"]
-    end
+GraphQL hardening — max execution depth 15, exception details only in Development — is applied by `AddTrackHubGraphQLServer` and therefore covers every GraphQL service uniformly.
 
-    web --> app --> domain
-    infra --> domain
+---
 
-    subgraph Pipeline["CQRS Mediator Pipeline"]
-        direction TB
-        b1["1. Logging"]
-        b2["2. Validation<br/><i>FluentValidation</i>"]
-        b3["3. Authorization<br/><i>[Authorize] attribute</i>"]
-        b4["4. Caching<br/><i>[Caching] attribute</i>"]
-        b5["5. Rate Limiting<br/><i>[RateLimiting] attribute</i>"]
-        b6["6. Handler Execution"]
+## Frontend
 
-        b1 --> b2 --> b3 --> b4 --> b5 --> b6
-    end
-```
+The React portal's internals — data-access layering, code generation against the producers' SDLs, i18n, contextual help and the public status page — are documented on the [Frontend](Frontend) page.
 
-### Inter-Service Communication
+Security hardening applied in the browser:
 
-All service-to-service calls use **GraphQL** with:
+- **Token refresh mutex** — a single in-flight refresh, so concurrent 401s cannot race
+- **GraphQL injection prevention** — values travel as GraphQL variables only; there is no string interpolation of user input into documents
+- **Schema-checked operations** — every document is validated by codegen against the producers' exported SDLs, so backend drift is a compile error
+- **Error boundary** and a toast notification system (no raw `alert()`)
+- **Security meta headers** — `X-Content-Type-Options`, `X-Frame-Options`
+- **Request timeouts** — 30 s for API calls, 60 s for file transfers
+- **Help content rendering** — Markdown is rendered with raw HTML disabled at both the authoring layer (build validation) and the rendering layer (`skipHtml`)
+- **Map popup escaping** — Leaflet and Google InfoWindow assign their content via `innerHTML`, so every interpolated value passes through `escapeHtml`
 
-- **Polly resilience** — Retry (3×, exponential backoff) + circuit breaker
-- **Bearer token propagation** — User context forwarded on downstream calls
-- **30-second timeout** — Configurable per client
-- **Client credentials flow** — For background services (SyncWorker)
+---
+
+## Backend
+
+The four-layer structure, the CQRS mediator and its behavior pipeline, the composition root and the middleware order are documented on the [Architecture](Architecture) page. Service-to-service calls, resilience policies and identity propagation are on [Inter-Service Communication](Inter-Service-Communication).
 
 ---
 
@@ -206,6 +176,5 @@ All service-to-service calls use **GraphQL** with:
 - [Authorization Code Flow with PKCE](https://auth0.com/docs/get-started/authentication-and-authorization-flows/authorization-code-flow-with-pkce)
 - [OpenIddict Documentation](https://documentation.openiddict.com/)
 - [HotChocolate GraphQL](https://chillicream.com/docs/hotchocolate)
-- [PostgreSQL](https://www.postgresql.org/)
-- [PostGIS](https://postgis.net/)
-- [React.js](https://react.dev/)
+- [PostgreSQL](https://www.postgresql.org/) · [PostGIS](https://postgis.net/)
+- [React](https://react.dev/) · [Vite](https://vite.dev/) · [TanStack Query](https://tanstack.com/query)
