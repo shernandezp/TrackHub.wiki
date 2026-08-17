@@ -20,14 +20,21 @@ The **`trip-management`** feature key gates the whole tenant surface: the portal
 
 ## Trip lifecycle
 
+**The lifecycle is zero-touch.** Users plan; the system measures; dispatchers handle exceptions.
+Nobody clicks Start per trip and nobody watches a screen to know when to close one. The manual verbs
+below all still exist, but as **overrides** — for dead GPS, indoor docks and dispatcher corrections —
+and the timeline's `Source` (`Detection` / `Portal` / `ServiceClient`) is the permanent record of
+which path a transition took.
+
 ```mermaid
 stateDiagram-v2
     [*] --> Created
-    Created --> InProgress: startTrip
+    Created --> InProgress: arrives at origin zone (auto) · startTrip (override)
     Created --> Cancelled: cancelTrip
     InProgress --> Paused: pauseTrip
     Paused --> InProgress: resumeTrip
-    InProgress --> Completed: completeTrip
+    InProgress --> Completed: last stop closes (auto) · completeTrip (override)
+    Paused --> Completed: completeTrip
     InProgress --> Aborted: abortTrip
     Paused --> Aborted: abortTrip
     Completed --> [*]
@@ -35,29 +42,89 @@ stateDiagram-v2
     Aborted --> [*]
 ```
 
-A single **transition matrix** is the source of truth; every lifecycle mutation validates against it rather than checking statuses ad hoc.
+A single **transition matrix** is the source of truth; every lifecycle mutation validates against it
+rather than checking statuses ad hoc. **Automation gets no private back door** — an auto-start and a
+dispatcher's Start go through the same writer funnel and share the same idempotency key, so the two
+can race and exactly one wins.
 
-Stops progress independently: `Pending → Arrived → Departed`, or `Skipped`. Deliveries close out as `Pending`, `Delivered`, `PartiallyDelivered` or `Rejected`.
+Stops progress independently: `Pending → Arrived → Departed`, or `Skipped`. Deliveries close out as
+`Pending`, `Delivered`, `PartiallyDelivered` or `Rejected`.
+
+### One vehicle, one trip
+
+`ux_trips_transporterid_inprogress` — a partial unique index over `status IN ('InProgress','Paused')`
+— makes this a database fact. **Paused counts as occupied**: pausing is not releasing, the load is
+still on the truck. A second trip starting on a busy unit is refused with `TRIP_TRANSPORTER_BUSY`.
+
+The per-vehicle queue follows from it: at most one `Created` trip per idle vehicle is ever armed, in
+planned order, and only inside its activation window. Trip N+1 cannot arm while trip N is still
+`Created` — including when trip N is overdue and nobody has cancelled it. Running Thursday's trip
+before anyone noticed Monday's never left is a dispatcher's decision, not the system's.
+
+### Phase, not status
+
+A board full of rows reading `InProgress` is why a dispatcher used to open each one. `TripVm` carries
+a **derived** phase — `Scheduled | Armed | AtOrigin | InTransit | AtStop | Overdue | Paused |
+Completed | Cancelled | Aborted` — computed on every read by `TripPhaseResolver` and never stored. A
+persisted phase is one more thing that can disagree with the timestamps it came from.
+
+`AtOrigin` requires a **measured** origin arrival, not merely the absence of a departure — otherwise
+every trip on an account running the manual flow would read "Loading at …" for its entire run.
 
 ---
 
 ## Detection
 
-`TripDetectionService` handles `ProcessTripPositionsCommand` (`Resources.TripTracking` / `Custom`) over the account's `InProgress` trips only.
+`TripDetectionService` handles `ProcessTripPositionsCommand` (`Resources.TripTracking` / `Custom`).
+Its working set is the account's `InProgress` trips for the batch's transporters, **plus at most one
+armable `Created` trip per otherwise-idle vehicle** — so the set grows by one row per vehicle, never
+by the backlog.
 
-| Signal | Rule |
+Per position, in this order:
+
+| Step | Rule |
 |---|---|
-| **Arrival** | `ST_Contains(stop.ArrivalGeom, point)` |
-| **Departure** | 30 s debounce after leaving, tracked in `TripStop.OutsideSinceAt` |
-| **Corridor deviation** | 3 consecutive outside fixes, tracked in `Trip.ConsecutiveOutsideFixes`; the episode identity is `Trip.DeviationOpenedAt` |
+| **Arm** (`Created`, once) | Freeze `OriginGeom` and every stop's `ArrivalGeom`, stamp `ArmedAt`. Writes **no** event, so an armed-but-never-run trip stays deletable. |
+| **Auto-start** (`Created`) | The unit is inside its origin zone → `InProgress`, with `ActualStartAt = OriginArrivedAt =` the fix's `DeviceDateTime`. The trigger is **positional evidence, never a clock**. |
+| **Odometer** | Distance from the previous fix; rejects out-of-order and replayed fixes, and the caller skips the whole fix when it does. |
+| **Origin departure** | 30 s debounce out of `OriginGeom` (`Trip.OriginOutsideSinceAt`) — loading ends, transit begins. |
+| **Arrival** | Containment against the snapshotted `ArrivalGeom`. Suppressed while the vehicle still sits in its origin zone, or a round trip's return stop would register on the fix that started it. |
+| **Departure** | 30 s debounce, tracked in `TripStop.OutsideSinceAt` |
+| **Corridor deviation** | 3 consecutive outside fixes (`Trip.ConsecutiveOutsideFixes`); episode identity is `Trip.DeviationOpenedAt` |
+| **Auto-complete** | Last stop closed → `Completed` at the measured departure; or the final stop `Arrived` for `finalStopCompletionMinutes` (the depot case — a truck that parks never "departs"). |
+
+Arming comes **first** because it creates the geometry the containment test needs. The odometer comes
+**after** auto-start, so a queued trip accrues no distance baseline before its measured start.
 
 > **Detection state is persisted, never held in memory.** The Router pushes **one position per transporter per call**, so any debounce or run length kept in memory could never elapse. A test that feeds a whole scenario in a single call proves nothing about deployed behaviour — write tests that mirror the one-position-per-call reality.
 
-Idempotency comes from `TripEvent.IdempotencyKey` (unique) plus `(TripStopId, ClientEventId)` on proofs of delivery.
+Idempotency comes from `TripEvent.IdempotencyKey` (unique) plus `(TripStopId, ClientEventId)` on proofs of delivery. **It is always checked before any state guard** — a guard must never reject an event the server has already accepted, or an offline device retries it forever.
 
-### Arrival geometry is snapshotted
+### The working set is a unit of work
 
-A stop may reference a geofence. The geofence polygon is read **once**, at `StartTrip`, to snapshot the stop's `ArrivalGeom`. Editing that geofence mid-trip therefore cannot move a running trip's arrival area.
+`ITripDetectionUnitOfWork` loads the batch **once** as tracked rows and commits **once per fix**, so
+everything a fix measures lands together or not at all. It replaced six fine-grained writers that
+each re-read the row the request already held and saved on their own — five round trips, five
+transactions, and a half-applied fix if the process died between them.
+
+The commit boundary is the **idempotency boundary**: event-producing writes still commit
+individually, so one duplicate event cannot roll back a valid measurement beside it. A transition
+that loses its race reverts its own fields rather than detaching the row, because that row carries
+other pending measurements from the same fix.
+
+Origin and stop containment are evaluated **in memory** against geometry the load already
+materialised. A **corridor** buffers an entire route, is too large to load per batch, and is still
+tested in PostGIS.
+
+### Zone geometry is snapshotted at arming
+
+The origin zone and each stop's `ArrivalGeom` come from the linked geofence's polygon, or the point
+buffered by its radius. They are read **once, at arming** — spec 11a moved this from `StartTrip`,
+because origin arrival is what *causes* the start, so the geometry has to be frozen before it.
+Editing a geofence mid-flight therefore cannot move a watched trip's zones.
+
+Editing a still-`Created` armed trip's vehicle or origin **disarms** it, so the next cycle re-arms
+against the new plan rather than the old geometry.
 
 This read goes straight to `geofencing.geofences` as a read-only EF projection — **there is no TripManagement → Geofencing service call.**
 
@@ -170,6 +237,15 @@ The Router and SyncWorker identities hold `TripTracking/Custom` **and nothing el
 
 Reporting drains four paged feeds (500 per page, 100 000-row defensive cap) through `Infrastructure/GraphQLApi/TripReportReader.cs`, backing six catalog reports: `trip-summary`, `trip-detail`, `trip-on-time-performance`, `trip-stop-dwell`, `trip-toll-cost` and `trip-pod-export`. Only on-time-performance and toll-cost support PDF.
 
+Spec 11a added the **measured durations**, which is what makes "how long did loading actually take"
+answerable: `trip-summary` carries `OriginArrivedAt`, `OriginDepartedAt`, `LoadingMinutes`,
+`TransitMinutes` and `TotalMinutes` alongside the planned columns, and `trip-detail` /
+`trip-stop-dwell` carry each stop's `Activity`, so a dwell reads as loading or unloading time rather
+than an anonymous gap.
+
+> These columns are read off **TripManagement's SDL by a separate service**. Republishing one side
+> without the other breaks them, and no smoke test covers it yet — see spec 11b §4.
+
 ---
 
 ## Views
@@ -196,3 +272,31 @@ TripManagement additionally reads — but never owns or migrates — `geofencing
 | `AllowedCorsOrigins` | Origins allowed to call the API from the browser |
 
 The portal reaches this service through `REACT_APP_TRIPMANAGEMENT_ENDPOINT`; other backend services reach it through `AppSettings:GraphQLTripManagementService`.
+
+### Per-account tuning (`trip-management` feature `ConfigurationJson`)
+
+Edited in the systemadmin account-features panel; every default below is mirrored there, and the
+service falls back to it when a key is absent or malformed.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `autoLifecycle` | `true` | Account kill switch. `false` = no arming, no auto-start, no auto-completion — the manual flow, unchanged. For fleets without reliable GPS. |
+| `activationLeadMinutes` | 60 | How long before `PlannedStartAt` a trip becomes armable |
+| `overdueGraceMinutes` | 120 | How long past a planned start before the phase reads `Overdue` |
+| `finalStopCompletionMinutes` | 30 | Dwell at an `Arrived` final stop before dwell-based completion |
+| `backfillLookbackHours` | 24 | How far back an "already in transit" declaration searches Geofencing's visit history |
+| `delayThresholdMinutes` | 15 | Past a stop's planned window before `TripDelayed` |
+| `scheduleLeadMinutes` | 60 | Lead window for the `TripStartDue` reminder |
+
+## Deploying a schema change to this service
+
+The `trip` schema has **no `__EFMigrationsHistory`** — it is hand-managed by standing decision. Apply
+`tools/sql/add-zero-touch-lifecycle.sql`: it ends in `ROLLBACK` so the first run proves the
+statements succeed without changing anything; re-run with `COMMIT` to apply.
+
+**Its guard will fire on any database predating spec 11a.** The one-vehicle-one-trip index cannot be
+created while a vehicle holds two open trips, and no pre-11a database satisfies that. The script
+aborts loudly and names the offending vehicles — resolve them (complete, cancel or abort) and re-run.
+
+Republish **TripManagement, Reporting and the portal together**: Reporting reads the measured-duration
+columns off TripManagement's SDL, and the portal reads `phase`, `phaseDelayed` and `pendingStopCount`.

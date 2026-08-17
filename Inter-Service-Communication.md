@@ -62,9 +62,17 @@ Clients are created through `IGraphQLClientFactory.CreateClient(Clients.X[, asSe
 
 **Registration is centralized.** Every named client is registered through `services.AddGraphQLClient(name, …)` or `AddGraphQLServiceClient(name)` in `Common.Infrastructure` — never a raw `AddHttpClient`. The extension applies:
 
-- a **30 s timeout** (Manager → Router uses 120 s)
+- a **30 s timeout** (Manager → Router uses 120 s), applied to the **resilience pipeline**
 - `Authorization` and `x-correlation-id` header propagation
 - an explicit **resilience choice**
+
+> **`HttpClient.Timeout` alone is not the timeout.** `AddStandardResilienceHandler` sets it to
+> `InfiniteTimeSpan` and governs from inside the pipeline. Until Common **1.0.15** the pipeline was
+> left at its defaults — **10 s per attempt, 30 s total** — so every declared `timeoutSeconds` was
+> inert and Manager → Router was really a 10 s client, which killed manual sync dispatch whenever the
+> Router's app pool was cold. `timeoutSeconds` now sets `AttemptTimeout`, with `TotalRequestTimeout`
+> and `CircuitBreaker.SamplingDuration` moved in step (the library validates them against one another
+> and throws at startup if they disagree). Pinned by `GraphQLClientTimeoutTests`.
 
 | Policy | When | Services using it |
 |---|---|---|
@@ -94,6 +102,25 @@ Two permissions are deliberately distinct:
 |---|---|---|
 | `Operators/Custom` | "may operate this GPS integration" — ping, manual sync | Manager and User roles |
 | `Credentials/Custom` | "may view decrypted credential material" | Credential administration only — granting it anywhere also grants sight of provider secrets |
+
+### Choosing the client: match the target's `[Authorize]`, not the trigger
+
+Pick the variant from the grant the **producer** requires, not from who happened to start the call.
+If the required `Resource/Action` is one **no portal role holds**, the propagating client can only
+ever be refused — the caller's token is the wrong identity by construction.
+
+Audited 2026-07-30 against the seeded role matrix. `OperatorSyncRuns/Write`, `OperatorHealth/Write`
+and `Alerts/Write` are service-only, so `OperatorSyncRunWriter`, `OperatorHealthCheckWriter` and
+`AlertEventWriter` are `asService: true`. They previously propagated, which meant a **manual** sync
+recorded its telemetry as the triggering user and got `FORBIDDEN` — the run record was lost and the
+portal reported *"Sync did not complete"* for a sync that had actually succeeded.
+
+Two things kept that hidden:
+
+- **Background syncs were fine.** The SyncWorker host registers every client with
+  `headerPropagation: false`, so those writers already ran as the service. Only manual sync broke.
+- **`DeviceSyncWriter` still propagates and works by luck** — it needs `SynchronizedDevices/Write`,
+  which the Manager role happens to hold. The identical call fails for a plain `User`.
 
 ### Naming convention
 

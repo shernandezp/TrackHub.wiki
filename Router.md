@@ -202,6 +202,25 @@ Both guards assume a **single SyncWorker instance**. Scaling the worker out woul
 
 `triggerOperatorSync` is an **authorized user feature**, not an internal-only operation. It carries `[Authorize(Resource = Resources.Credentials, Action = Actions.Custom)]` — the same grant portal roles hold for `PingOperator` — plus `[RateLimiting]`. Any provider-touching operation reachable on demand must ship with both.
 
+Manual sync runs the **whole** pipeline synchronously inside the Manager → Router call: provider read, device write-back, run record, health observation, alerts. The caller waits for every downstream write, so the dispatch client's timeout must cover the lot (see [Inter-Service Communication](Inter-Service-Communication#registration-is-centralized) — the declared 120 s was inert until Common 1.0.15).
+
+Its write-backs use the **service** identity, not the caller's: the run record, health observation and alert all need grants no portal role holds. See [Choosing the client](Inter-Service-Communication#choosing-the-client-match-the-targets-authorize-not-the-trigger).
+
+---
+
+## Why a synced device is not on the map
+
+A **device is not a map object — the transporter is.** `devicePositionsByUser` returns positions for transporters **visible to the caller**, so a synced device surfaces only when BOTH links exist:
+
+1. an active `transporter_device_assignments` row binding the device to a transporter, and
+2. that transporter belongs to a group the viewing user is in.
+
+Either link missing produces an empty map with a healthy provider, a successful sync and no error. `GetPositionsByUser.LogEmptyMapDiagnosticsAsync` names which link broke.
+
+- `AutoAssignNewDevicesAsync` (Manager) creates the transporter, the assignment and the group membership — but **only for devices a sync has just discovered**. That is deliberate: re-assigning on every sync would resurrect transporters an operator unassigned on purpose. A device already in the catalog is never retroactively given a transporter; emptying the catalog is the only way to re-trigger it (`tools/sql/reset-operator-devices-pgadmin.sql`).
+- It places the transporter in the group literally named **`General`**, regardless of which groups the account's users belong to. If your users sit elsewhere, the sync succeeds and the map stays empty — see finding **SY-01**.
+- Unassigned devices are not inherently a defect: a provider that declares no `DeviceCatalog` capability has no discovery endpoint at all, so its devices are registered by hand.
+
 ---
 
 ## Position attributes

@@ -60,7 +60,7 @@ Unit tests run against EF InMemory, which is fast and convenient — and diverge
 
 | Divergence | Consequence |
 |---|---|
-| InMemory defaults to `TrackAll`; Manager's `ApplicationDbContext` is `NoTracking` | A row fetched for mutation without `Attach` is silently discarded at `SaveChangesAsync`. The unit test passes. |
+| InMemory defaults to `TrackAll`; every `ApplicationDbContext` is `NoTracking` | **Both** failure modes are invisible. An untracked mutation is silently discarded at `SaveChangesAsync`; and `Attach`ing a row the request already holds **throws** on the second write, which under `TrackAll` is a harmless no-op. The unit test passes either way. Set `UseQueryTrackingBehavior(NoTracking)` on every writer fixture — doing so in TripManagement turned 25 green tests red and revealed that its entire zero-touch lifecycle had never run in production. |
 | InMemory has no `json` column semantics | `Distinct()` / `GroupBy()` over an entity containing `transporter_position.attributes` fails on real PostgreSQL with `42883`. The unit test passes. |
 | InMemory evaluates un-translatable LINQ client-side | `OrderBy` over a projected record struct member, or `GroupBy(...).Select(g => g.First())`, throws only against Npgsql. The unit test passes. |
 
@@ -69,6 +69,33 @@ Unit tests run against EF InMemory, which is fast and convenient — and diverge
 `Infrastructure.UnitTests/WorkforceQueryTranslationTests` demonstrates the pattern: run the reader against the **real Npgsql provider pointed at an unreachable host**. Translation happens before the connection is attempted, so a translation failure is distinguishable from a connection failure — **and no database is required.**
 
 Use this whenever a query's translatability is in question.
+
+---
+
+## What no unit test will catch: the seam between layers
+
+Handler fixtures mock the writers. Writer fixtures call the writers directly. **Nothing joins the
+two** — and that seam is where spec 11a's worst defect lived: every automatic path threw on its
+second write to a trip, Router swallowed it, and 334 tests stayed green over a total outage.
+
+Two shapes close it, and both are cheap:
+
+- **An end-to-end fixture** that wires the real service to the real writers on one context
+  configured exactly as the composition root registers it (`ZeroTouchEndToEndTests`). It found a
+  regression on its first run.
+- **A multi-write fixture** with one case per real call sequence — arm-then-start,
+  odometer-then-debounce, create-then-declare (`MultiWriteRequestTests`) — plus a persistence
+  fixture that writes and re-reads with `AsNoTracking` for every writer mutation
+  (`WriterPersistenceTests`), because the *fix* for a tracking bug has the opposite failure mode: a
+  silent no-op.
+
+Even so, a deployed run found **six** further defects these could not: an unapplied migration, real
+data violating a new invariant, stale smoke payloads, cleanup that could not release a shared
+resource, idempotency ordering in three handlers, and a misclassified GraphQL error code. Each one
+depended on state a unit test constructs by hand — and therefore constructs correctly.
+
+**For anything the position feed drives, the smoke suite is the evidence. The unit suite is the
+design check.**
 
 ---
 
@@ -92,6 +119,9 @@ The behavior tests in `Common.Application.Tests/Behaviors/AccountScopeBehaviorTe
 - **Every new inter-service call gets a Layer A test**, and complex or critical ones get a Layer B round-trip.
 - **Provider mappers carry a value-correctness unit test.** The provider fetch and mapping is the money path — speed, odometer and position feed reports, and billing.
 - **Assert round-trip properties, not literals**, for anything timezone-dependent. A `datetime-local` helper that skips the offset shift round-trips correctly under `TZ=UTC`, which is exactly what dev boxes and CI run.
+- **A test fixture must mirror the production registration.** Tracking behaviour, provider, interceptors. A fixture that configures the context differently from the composition root is testing something that does not ship.
+- **The smoke suite must be repeatable.** Tests share seed data, so cleanup goes in a `finally` AND setup defensively clears what a crashed run left behind. Cleanup must also be *able* to succeed: `deleteTrip` is refused for a trip with events, so cleaning a started trip with it did nothing for months and left the shared vehicle held.
+- **A skip is an answer; a silent pass is not.** `Assert.Ignore` naming the missing entitlement, seed row or setting. And never let a document-validation error satisfy a negative assertion — but note `HC0018` is a *runtime* non-null violation, not a document error, and treating it as one turns legitimate skips into hard failures.
 
 ---
 

@@ -162,6 +162,27 @@ Every recurring job except the Router's SyncWorker runs as a **hosted service in
 
 ---
 
+## Updates and rollback
+
+Updates rebuild `<compose-project>-<service>:latest` in place. Both update paths
+(`deploy.sh --build`, `update-service.sh`) tag the image they are about to overwrite as
+**`:previous`** first — without that the replaced image is left dangling and the deployment
+cannot be reversed. `:previous` holds only the last update; use `rollback.sh tag` for a
+named version you want to keep.
+
+Rollback is **image-level only**: it re-points `:latest` at an older image and recreates the
+container. It does not touch the database (migrations are forward-only), the generated
+`appsettings`, or seeded data.
+
+**Only the portal reports a version.** It is served as static files from the
+`trackhub-frontend` volume, so the image tag says nothing about what a browser loaded — the
+build stamp is rendered in the footer and on `/status` (`package.json` version + `vite build`
+timestamp, injected by `vite.config.ts`). Backend services carry no version surface; their
+image tags are the record. Runbook: `TrackHub.Deployment/INSTALL.md` →
+*Version Management & Rollback*.
+
+---
+
 ## State outside PostgreSQL
 
 **Uploaded documents are not in the database.** They live on the `manager-documents` volume (or in S3 / Azure Blob), capped at 50 MB per upload by nginx.

@@ -615,7 +615,7 @@ Access is granted if **either** the policy path or the role path resolves to a m
 
 | View | Schema | Purpose |
 |---|---|---|
-| `vw_transporter_position` | `public` | User-scoped transporter positions, joined through `transporter_position → transporters → transporter_group → user_group` |
+| `vw_transporter_position` | `public` | Account-scoped latest transporter positions — `telemetry.transporter_position → app.transporters`; group narrowing is applied per caller through `vw_visible_transporter` |
 | `vw_geofence` | `public` | User-scoped geofence access |
 | `vw_users` | per-owner | Resolves the acting user's account locally, avoiding a cross-service call per request |
 | `vw_visible_transporter` | per-owner | The single source of portal group visibility — `app.transporters → app.transporter_group → app.user_group` |

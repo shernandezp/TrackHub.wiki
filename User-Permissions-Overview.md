@@ -8,7 +8,12 @@ Related pages: [Security and Identity](Security-and-Identity) · [Architecture](
 
 ## Permission model
 
-TrackHub implements a **dual-path authorization model** combining Role-Based Access Control (RBAC) with Policy-Based Access Control (PBAC). Every request is checked against the caller's roles *and* policies to decide whether the required `Resource + Action` pair is allowed.
+TrackHub implements a **dual-path authorization model** combining Role-Based Access Control (RBAC) with Policy-Based Access Control (PBAC). A request is allowed when **either** path grants the required `Resource + Action` pair.
+
+- **Roles** are the primary gate and carry the bulk of every user's access. They are coarse, reusable bundles: `Administrator`, `Manager`, `User`, `Audit`.
+- **Policies** are **additive grants** layered on top — the lever for raising *one* user above their role without widening the role for everyone who holds it. Attaching policy `TripDeleters` to `Trips/Delete` and assigning it to a single dispatcher gives that dispatcher the action and changes nothing for anyone else. A policy can also grant a pair no role grants at all.
+
+A resource/action with **no** policy attached grants nothing through the policy path, so the role remains the only route. Policies never *remove* access: attaching one to a resource/action cannot revoke it from a role that already grants it.
 
 ```mermaid
 graph TB
@@ -46,8 +51,10 @@ graph TB
 2. `AuthorizationBehavior` in the CQRS pipeline intercepts it.
 3. It reads the `[Authorize(Resource, Action, PrincipalTypes)]` attribute on the command or query.
 4. It asks the Security service: *"does this principal have permission for Resource X, Action Y?"*
-5. Security checks the **policy path** and the **role path**.
-6. Access is granted if **either** path resolves to a match.
+5. Security evaluates the **role path** (`IsInRoleAsync`) and the **policy path** (`AuthorizeAsync`) in one call.
+6. Access is granted if **either** path resolves to a match — `IdentityService.AuthorizeUserAsync` is `role OR policy`.
+
+Decisions are cached for 30 s in `Common.Infrastructure.IdentityService`, so a newly attached policy or role grant can take up to half a minute to take effect for an already-active session.
 
 Authorization answers *"may this caller do this?"* — it says nothing about *which tenant* was named. That is enforced separately and centrally by `AccountScopeBehavior`; see [Architecture](Architecture#tenant-scoping-fail-closed).
 
@@ -104,20 +111,55 @@ Roles support a `ParentRoleId` hierarchy column, but **grant resolution does not
 
 ---
 
+## The mandatory baseline
+
+Every authenticated portal user reaches the shell, the dashboard, their profile and the reports
+catalog **before any account feature is enabled**. These pairs are therefore not optional — a role
+missing any one of them has a broken sign-in, not a reduced one. `Administrator`, `Manager` and
+`User` all hold the full set.
+
+| Resource.Action | What breaks without it |
+|---|---|
+| `Accounts.Read` | `accountContext` (status + branding + features bootstrap), `accountSettingsByUser`, `accountByUser` — the shell cannot render |
+| `Profile.Read` / `Profile.Edit` | `userSettings`, `currentUser`, `currentPrincipal`, `userIsAdmin`/`userIsManager`, profile save |
+| `Users.Custom` | self-service password change |
+| `Positions.Read` | `devicePositionsByUser` (the live map itself), `reverseGeocode`, `tripsByTransporter` |
+| `Transporters.Read` | `transporterLookupByUser` — unit list and every unit picker |
+| `Devices.Read` | `deviceLookup` (dashboard operator filter) |
+| `Groups.Read` | `groupLookup` (dashboard group filter) |
+| `Operators.Read` | `operatorLookup` (dashboard operator filter) |
+| `PointsOfInterest.Read` | POI map overlay |
+| `Alerts.Read` | critical-alerts stat tile |
+| `Notifications.Read` / `.Edit` | in-app notification feed and mark-as-read |
+| `Reports.Read` | the reports catalog (its contents are filtered separately by feature and role) |
+
+**The live map is never feature-gated** (spec 07 §3): visualizing latest positions of group-visible
+transporters is core behavior. There are no `maps.*` feature keys. Anything on the dashboard that
+*is* feature-gated — today only the in-geofence tile and geofence overlay (`geofencing`) — must be
+hidden by the portal when the feature is off, never called and allowed to error.
+
 ## Permissions by screen
 
 ### Dashboard
 
-The main operational screen: live map and transporter positions.
+The main operational screen: live map, transporter positions and route replay.
 
 | Resource | Actions | Description |
 |----------|---------|-------------|
-| Credentials | Custom, Read | Custom: update an operator's token / refresh token when required |
-| Devices | Read | View devices on the map |
-| Geofencing | Read | View geofence boundaries on the map |
-| Operators | Read | View operator information |
-| Positions | Custom, Read | Custom: update the local transporter position; Read: view positions |
-| Transporter Type | Read | View transporter type classifications |
+| Accounts | Read | Account settings (map provider, refresh interval) and the account context bootstrap |
+| Alerts | Read | Open critical-alert count |
+| Devices | Read | `deviceLookup`, used to resolve the operator filter to units |
+| Geofencing | Read | In-geofence count — **also gated by the `geofencing` feature**; the tile is hidden when it is off |
+| Geofences | Read | Geofence overlay shapes — same feature gate |
+| Groups | Read | Group filter |
+| Operators | Read | Operator filter |
+| Points of Interest | Read | POI overlay |
+| Positions | Read | Live positions, route replay, reverse geocoding |
+| Transporters | Read | Unit list, group and operator membership resolution |
+
+`Positions/Custom` is a **service-identity** write from the Router feed (`bulkTransporterPosition`,
+`persistResolvedAddress`) and is never used by the portal. `Credentials` is not a dashboard resource
+— it belongs to GPS Integration.
 
 ### Account Management
 
@@ -213,12 +255,16 @@ Platform-level administration.
 
 | Screen | Resource | Delete | Edit | Read | Write | Custom |
 |--------|----------|:------:|:----:|:----:|:----:|:------:|
-| **Dashboard** | Credentials | | | ✅ | | ✅ |
+| **Dashboard** | Accounts | | | ✅ | | |
+| | Alerts | | | ✅ | | |
 | | Devices | | | ✅ | | |
+| | Geofences | | | ✅ | | |
 | | Geofencing | | | ✅ | | |
+| | Groups | | | ✅ | | |
 | | Operators | | | ✅ | | |
-| | Positions | | | ✅ | | ✅ |
-| | Transporter Type | | | ✅ | | |
+| | Points of Interest | | | ✅ | | |
+| | Positions | | | ✅ | | |
+| | Transporters | | | ✅ | | |
 | **Account Mgmt** | Accounts | | ✅ | ✅ | | |
 | | Devices | ✅ | | ✅ | ✅ | |
 | | Documents | ✅ | ✅ | ✅ | ✅ | |
@@ -251,6 +297,55 @@ Platform-level administration.
 - `Trips/Custom` covers `planTripRoute`, `shareTrip` and `revokeTripShare`.
 - `TollCatalog` Write/Edit/Delete is deliberately withheld from Manager and User — the toll catalog is platform reference data, so non-administrators can read stations, tariffs and vehicle classes but never create, edit or delete one.
 - `TripTracking/Custom` (`processTripPositions`, the Router/SyncWorker position feed) is a **service-client grant only** and is never assigned to a role.
+
+---
+
+## Minimum matrix per role
+
+A role is *complete* when it holds every pair the screens that role can open actually call. Screen
+visibility is decided in `App.tsx`: `systemAdmin` is Administrator-only, `manageAdmin` and
+`gpsIntegration` are Manager-or-Administrator, everything else is open to any `User` principal.
+
+### Manager — 63 pairs, all granted
+
+| Screen | Adds |
+|---|---|
+| Baseline (above) | the 14 mandatory pairs |
+| Account Management | `Users` R/W/E/D + Custom · `Groups` R/W/E/D · `Transporters` R/W/E/D · `PointsOfInterest` R/W/E/D · `Documents` R/W/E/D · `Drivers` R/W/E/D · `PublicLinks` R/W/D · `Notifications` R/W/E/D · `Accounts.Edit` · `Alerts.Edit` · `Audit.Read` · `BackgroundJobs.Read` · `Permissions.Read` · `AccountFeatures.Read` |
+| GPS Integration | `GpsIntegrationDashboard.Read` · `Operators` W/E/D/Custom · `Credentials` W/E · `SynchronizedDevices` R/E · `OperatorSyncRuns.Read` · `Devices.Delete` |
+| Geofences | `Geofences` R/W/E/D |
+| Platform Status | `OperatorSyncRuns.Read` (the SyncWorker tile) |
+
+The **only** pairs a Manager cannot reach are `Administrative.Read` and `Administrative.Write` — the
+`/status` announcement CRUD and background-jobs table, which are Administrator-only by design and
+hidden from the Manager tier in the UI.
+
+### User
+
+Holds the full baseline plus `Geofences` R/W/E/D, `Documents.Read`, `Groups.Read`, `Notifications`
+R/W/E/D, `Operators.Custom`, `TollCatalog.Read`, `TransporterType.Read`, and `Trips`
+R/W/E/Export/Custom.
+
+**`Trips/Delete` is deliberately withheld** — the dispatcher creates and runs trips; retiring one is
+a Manager action. The portal hides the three destructive trip controls (delete trip, remove stop,
+delete delivery) from anyone without the pair rather than letting the click fail. Grant it to an
+individual dispatcher with a policy (below) instead of widening the role.
+
+## Raising one user above their role
+
+The role matrix is meant to stay small and coherent. Per-user exceptions belong in policies:
+
+1. **System Administration → Policies**: create a policy (e.g. `TripDeleters`).
+2. Attach the resource/action pairs it grants (e.g. `Trips` + `Delete`).
+3. Assign the policy to the individual users who need it.
+
+Enforcement then admits them through the policy path while everyone else keeps the role's answer.
+`authorizedActions` returns the union of both paths, so the portal hides or shows the corresponding
+controls automatically — no code change per exception.
+
+> Policies grant; they never restrict. If you want to *remove* an action from a role, edit the role
+> matrix — and note that `SeedRoleResourceActionsAsync` only ever ADDS rows, so a retracted grant
+> needs explicit cleanup SQL against `security.resource_action_role`.
 
 ---
 

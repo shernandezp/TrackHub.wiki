@@ -171,6 +171,12 @@ Three things make that work:
 
 If nginx or the frontend itself is down, nothing can self-report. That is accepted.
 
+### Build stamp
+
+`src/constants/appVersion.ts` exposes the portal's own version — `package.json` "version" plus the moment `vite build` ran, both statically replaced by `vite.config.ts` `define`. It is rendered in the shell footer (`v1.1.0`) and on `/status` (`v1.1.0 · 2026-07-28 14:32 UTC`).
+
+The portal is the **only** component that reports a version. It ships as static files copied into a shared volume, so its Docker image tag says nothing about what a given browser actually loaded; the backend services are identified by their image tags instead. The build *timestamp* is what makes two builds of the same version distinguishable, which is the practical case when verifying a deployment or a rollback. See [Deployment and Operations](Deployment-and-Operations#updates-and-rollback).
+
 ### Route gating
 
 `RouteDefinition.public` marks a route reachable by every principal type. Omitting `principalTypes` **defaults to `[User]`**, so "public" had to be explicit — without the flag, a Driver or public-link principal was redirected to `/dashboard`, which is itself `User`-only, and the two bounced forever. `App.tsx`'s `routeAllowed` and the Sidenav filter both honour it.

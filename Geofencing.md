@@ -105,6 +105,6 @@ Reporting's `GeofenceReader` drains pages at 500 per page with a 100 000-row def
 
 ## Schema access
 
-Geofencing owns the `geofencing` schema (`geofences`, `geofenceevents`) and maps `app.accounts`, `app.account_features` and `app.audit_events` read-only, excluded from its migrations. It also uses the `vw_transporter_position` and `vw_user` views for user-scoped access.
+Geofencing owns the `geofencing` schema (`geofences`, `geofenceevents`) and maps `app.accounts`, `app.account_features` and `app.audit_events` read-only, excluded from its migrations. It also uses the `vw_transporter_position` (latest positions from `telemetry.transporter_position`, account-scoped), `vw_visible_transporter` (group visibility, applied per caller: Administrator/Manager read account-wide, plain users only their groups' transporters) and `vw_user` views.
 
 PostGIS is required. One `CREATE EXTENSION postgis` covers both this schema and `trip` — they share the `TrackHub` database.
