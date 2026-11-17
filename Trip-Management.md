@@ -4,7 +4,7 @@ The TripManagement service plans, dispatches and tracks trips: ordered stops, de
 
 It owns the **`trip`** schema inside the shared `TrackHub` database, with PostGIS geometry at SRID 4326. In development it listens on `https://localhost:5006` / `http://localhost:5007`; behind nginx it sits at `/Trip/`.
 
-Related pages: [Database](Database#trip-schema) · [Router](Router) · [Reporting](Reporting)
+Related pages: [Database](Database#trip-schema) · [Router](Router) · [Geofencing](Geofencing) · [Reporting](Reporting)
 
 ---
 
@@ -12,7 +12,7 @@ Related pages: [Database](Database#trip-schema) · [Router](Router) · [Reportin
 
 The **`trip-management`** feature key gates the whole tenant surface: the portal `/tripManager` dispatch board, every `Trips` and `TripTracking` command and query, both background jobs, the position feed and public-link resolution.
 
-`Resources.TollCatalog` is deliberately **not** gated. The toll catalog is Administrator-maintained platform reference data with no `AccountId`, so gating it on a tenant feature would misclassify it.
+`Resources.TollCatalog` is deliberately **not** gated. The toll catalog is Administrator-maintained platform reference data with no `AccountId` (SVD-12), so gating it on a tenant feature would misclassify it.
 
 > The service registers its **own** `IFeatureFlagService` in `Infrastructure/TripDB/DependencyInjection.cs`. `Common`'s default is fail-**open** (`AlwaysEnabledFeatureFlagService`, registered with `TryAddScoped`), so a service that does not override it silently ignores every `[RequireFeature]` attribute.
 
@@ -29,7 +29,7 @@ which path a transition took.
 ```mermaid
 stateDiagram-v2
     [*] --> Created
-    Created --> InProgress: arrives at origin zone (auto) · startTrip (override)
+    Created --> InProgress: arrives at origin zone (auto) · startTrip / declareTripInTransit (override)
     Created --> Cancelled: cancelTrip
     InProgress --> Paused: pauseTrip
     Paused --> InProgress: resumeTrip
@@ -45,10 +45,12 @@ stateDiagram-v2
 A single **transition matrix** is the source of truth; every lifecycle mutation validates against it
 rather than checking statuses ad hoc. **Automation gets no private back door** — an auto-start and a
 dispatcher's Start go through the same writer funnel and share the same idempotency key, so the two
-can race and exactly one wins.
+can race and exactly one wins. `trips` and `trip_stops` map PostgreSQL's `xmin` as an optimistic
+concurrency token (a mapping, no DDL).
 
-Stops progress independently: `Pending → Arrived → Departed`, or `Skipped`. Deliveries close out as
-`Pending`, `Delivered`, `PartiallyDelivered` or `Rejected`.
+Stops progress independently: `Pending → Arrived → Departed`, or `Skipped`. Each stop carries an
+`Activity` (`Load`, `Unload`, `Other`). Deliveries close out as `Pending`, `Delivered`,
+`PartiallyDelivered` or `Rejected`.
 
 ### One vehicle, one trip
 
@@ -63,19 +65,33 @@ before anyone noticed Monday's never left is a dispatcher's decision, not the sy
 
 ### Phase, not status
 
-A board full of rows reading `InProgress` is why a dispatcher used to open each one. `TripVm` carries
-a **derived** phase — `Scheduled | Armed | AtOrigin | InTransit | AtStop | Overdue | Paused |
-Completed | Cancelled | Aborted` — computed on every read by `TripPhaseResolver` and never stored. A
-persisted phase is one more thing that can disagree with the timestamps it came from.
+`TripVm` carries a **derived** phase — `Scheduled | Armed | AtOrigin | InTransit | AtStop | Overdue |
+Paused | Completed | Cancelled | Aborted` — computed on every read by `TripPhaseResolver` and never
+stored (a persisted phase is one more thing that can disagree with the timestamps it came from).
 
 `AtOrigin` requires a **measured** origin arrival, not merely the absence of a departure — otherwise
 every trip on an account running the manual flow would read "Loading at …" for its entire run.
 
 ---
 
+## Planning inputs
+
+| Input | Surface | Notes |
+|---|---|---|
+| Portal create | `createTrip` + stop/delivery mutations | Origin and stops come from a geofence, a point of interest or a map point |
+| Bulk upload | `importTripsCsv` (`Trips/Write`) | Portal user's command, ≤ 2 000 rows, subject to the caller's group visibility. Place names resolve against the account's active geofences and points of interest (`PlaceReader`). **No batch failure**: every row reports its own outcome and the good ones land |
+| Partner import | `importTrips`, `updateTripStatus` | `ServiceClient` only |
+| Already under way | `declareTripInTransit(tripId, startedAt?)` | Called last by every planning input. Backfills the start from Geofencing's recorded departure from the origin zone within `backfillLookbackHours`; only when there is no such evidence does the declared `startedAt` apply, labelled `Portal` on the timeline. A future start is rejected |
+
+The origin zone is the linked geofence's polygon (`OriginGeofenceId`) or `OriginPoint` buffered by
+`OriginRadiusMeters`; each stop likewise uses its `GeofenceId` or its point plus `ArrivalRadiusMeters`.
+
+---
+
 ## Detection
 
-`TripDetectionService` handles `ProcessTripPositionsCommand` (`Resources.TripTracking` / `Custom`).
+`TripDetectionService` handles `ProcessTripPositionsCommand` (`Resources.TripTracking` / `Custom`),
+fed by the Router after each stored position batch when the account has `trip-management` enabled.
 Its working set is the account's `InProgress` trips for the batch's transporters, **plus at most one
 armable `Created` trip per otherwise-idle vehicle** — so the set grows by one row per vehicle, never
 by the backlog.
@@ -95,6 +111,7 @@ Per position, in this order:
 
 Arming comes **first** because it creates the geometry the containment test needs. The odometer comes
 **after** auto-start, so a queued trip accrues no distance baseline before its measured start.
+`autoLifecycle = false` disables arming, auto-start and auto-completion for the account.
 
 > **Detection state is persisted, never held in memory.** The Router pushes **one position per transporter per call**, so any debounce or run length kept in memory could never elapse. A test that feeds a whole scenario in a single call proves nothing about deployed behaviour — write tests that mirror the one-position-per-call reality.
 
@@ -103,9 +120,7 @@ Idempotency comes from `TripEvent.IdempotencyKey` (unique) plus `(TripStopId, Cl
 ### The working set is a unit of work
 
 `ITripDetectionUnitOfWork` loads the batch **once** as tracked rows and commits **once per fix**, so
-everything a fix measures lands together or not at all. It replaced six fine-grained writers that
-each re-read the row the request already held and saved on their own — five round trips, five
-transactions, and a half-applied fix if the process died between them.
+everything a fix measures lands together or not at all.
 
 The commit boundary is the **idempotency boundary**: event-producing writes still commit
 individually, so one duplicate event cannot roll back a valid measurement beside it. A transition
@@ -118,15 +133,13 @@ tested in PostGIS.
 
 ### Zone geometry is snapshotted at arming
 
-The origin zone and each stop's `ArrivalGeom` come from the linked geofence's polygon, or the point
-buffered by its radius. They are read **once, at arming** — spec 11a moved this from `StartTrip`,
-because origin arrival is what *causes* the start, so the geometry has to be frozen before it.
-Editing a geofence mid-flight therefore cannot move a watched trip's zones.
-
+Zones are read **once, at arming** — origin arrival is what *causes* the start, so the geometry has
+to be frozen before it. Editing a geofence mid-flight therefore cannot move a watched trip's zones.
 Editing a still-`Created` armed trip's vehicle or origin **disarms** it, so the next cycle re-arms
-against the new plan rather than the old geometry.
+against the new plan.
 
-This read goes straight to `geofencing.geofences` as a read-only EF projection — **there is no TripManagement → Geofencing service call.**
+These reads go straight to `geofencing.geofences` (and, for backfill, `geofencing.geofenceevents`)
+as read-only EF projections — **there is no TripManagement → Geofencing service call.**
 
 ---
 
@@ -143,9 +156,9 @@ Route geometry comes from **OpenRouteService** over plain REST (`Infrastructure/
 | A matched station has no tariff for the trip's vehicle class | Contributes **0** and sets `TollStatus = PartialNoTariff` |
 | The catalog is empty | `TollStatus = NoStations` and a **null** estimate — never a fabricated number |
 
-Tariffs are **temporal**: a price change closes the current row and inserts a new one, so a historical trip's estimate stays explainable.
+Stations are matched within `tollMatchToleranceMeters` (default 100) of the route. Tariffs are **temporal**: a price change closes the current row and inserts a new one, so a historical trip's estimate stays explainable.
 
-The catalog is platform reference data — `toll_stations`, `toll_tariffs`, `toll_vehicle_classes` carry no `AccountId`. `transporter_toll_classes` is the per-account mapping from a transporter (or transporter type) to a vehicle class.
+The catalog is platform reference data — `toll_stations`, `toll_tariffs`, `toll_vehicle_classes` carry no `AccountId`; stations and classes are deactivated/reactivated rather than deleted. `transporter_toll_classes` is the per-account mapping from a transporter (or transporter type) to a vehicle class.
 
 > **Performance note:** the `ST_DWithin(..., TRUE)` geography predicate used for station matching cannot use the geometry GiST index.
 
@@ -157,22 +170,20 @@ The catalog is platform reference data — `toll_stations`, `toll_tariffs`, `tol
 
 It **bypasses the mediator** (the pipeline's behaviours assume a principal) and resolves the link through Manager's shared `ResolvePublicLinkGrantCommand`.
 
-Three deliberate decisions:
-
 - **It is not output-cached.** A cache hit would never reach Manager's resolver, so it would neither count the access nor write the `PublicLinkAccessed` audit event — and it would keep serving a revoked link.
-- **Disclosure is driven by the `trip_shares` field flags**, not by client-side filtering. Every flag defaults to false; a disclosure flag fails closed.
+- **Disclosure is driven by the `trip_shares` field flags** (e.g. `IncludeStaffName`), not by client-side filtering. Every flag defaults to false; a disclosure flag fails closed.
 - **A disabled feature returns 404, not `FEATURE_DISABLED`** — non-disclosure. The page must not reveal that a trip exists.
 
 ---
 
-## Background services
+## Background jobs
 
-Both run as hosted services inside the web host — there is no separate worker process.
+Both run as scheduled jobs (`AddScheduledJob<T>`) inside the web host — there is no separate worker process.
 
-| Service | Job key | Interval | Purpose |
+| Job | Job key | Interval | Purpose |
 |---|---|---|---|
-| `TripEtaRefreshService` | `trip-eta-refresh` | 5 min | Recomputes the ORS ETA to the next pending stop; raises `TripDelayed` once per stop |
-| `TripScheduleReminderService` | `trip-schedule-reminder` | 15 min | Raises `TripStartDue`; it never changes trip status |
+| `TripEtaRefreshJob` | `trip-eta-refresh` | 5 min | Recomputes the ORS ETA to the next pending stop; raises `TripDelayed` once per stop |
+| `TripScheduleReminderJob` | `trip-schedule-reminder` | 15 min | Raises `TripStartDue`; it never changes trip status |
 
 Both are **on-work-only recorders**: an old `BackgroundJobRun` timestamp is the healthy steady state and renders neutrally on the status page. Do not "fix" that as a stuck job.
 
@@ -182,11 +193,11 @@ Both are **on-work-only recorders**: an old `BackgroundJobRun` timestamp is the 
 
 | Target | Protocol | Identity | Purpose |
 |---|---|---|---|
-| Manager | GraphQL | `trip_client` | Alert emission, job runs, driver/transporter/group validation, document metadata, public-link grants |
+| Manager | GraphQL | `trip_client` | Alert emission, job runs, staff/transporter/group validation, document metadata, public-link grants |
 | Telemetry | GraphQL | `trip_client` | `positionHistoryRange` for route replay |
 | OpenRouteService | REST | API key | Route geometry, corridors, ETAs |
 
-`trip_client` holds `Alerts/Write`, `BackgroundJobs/Write`, `Drivers/Read`, `Transporters/Read`, `Groups/Read`, `Documents/Read`, `PublicLinks/Write|Delete|Read`, `PositionHistory/Read` and `AccountFeatures/Read`.
+`trip_client` holds `Alerts/Write`, `BackgroundJobs/Write`, `Staff/Read`, `Transporters/Read`, `Groups/Read`, `Documents/Read`, `PublicLinks/Write|Delete|Read`, `PositionHistory/Read` and `AccountFeatures/Read` (seeded in Security's `CoreRbacSeedContribution`; re-run db-init after changing it).
 
 The Router and SyncWorker identities hold `TripTracking/Custom` **and nothing else** in this module, so they can call `processTripPositions` only.
 
@@ -201,15 +212,16 @@ The Router and SyncWorker identities hold `TripTracking/Custom` **and nothing el
 | Trip CRUD | `createTrip`, `updateTrip`, `deleteTrip` |
 | Assignment | `assignTrip` |
 | Routing | `planTripRoute` |
-| Lifecycle | `startTrip`, `pauseTrip`, `resumeTrip`, `completeTrip`, `cancelTrip`, `abortTrip` |
+| Lifecycle | `startTrip`, `declareTripInTransit`, `pauseTrip`, `resumeTrip`, `completeTrip`, `cancelTrip`, `abortTrip` |
 | Stop planning | `addTripStop`, `updateTripStop`, `removeTripStop`, `reorderTripStops` |
 | Stop progression | `recordStopArrival`, `recordStopDeparture`, `skipStop` |
 | Deliveries | `createDelivery`, `updateDelivery`, `updateDeliveryOutcome`, `deleteDelivery` |
 | Proof of delivery | `recordProofOfDelivery` |
 | Sharing | `shareTrip`, `revokeTripShare` |
+| Bulk planning | `importTripsCsv` |
 | Detection feed | `processTripPositions` |
 | External integration | `importTrips`, `updateTripStatus` |
-| Toll catalog | `createTollVehicleClass`, `updateTollVehicleClass`, `deactivateTollVehicleClass`, `createTollStation`, `updateTollStation`, `deactivateTollStation`, `createTollTariff`, `updateTollTariff`, `deleteTollTariff`, `importTollCatalog`, `setTransporterTollClass` |
+| Toll catalog | `create/update/deactivate/reactivateTollVehicleClass`, `create/update/deactivate/reactivateTollStation`, `create/update/deleteTollTariff`, `importTollCatalog`, `setTransporterTollClass` |
 
 ### Queries
 
@@ -218,7 +230,7 @@ The Router and SyncWorker identities hold `TripTracking/Custom` **and nothing el
 | `trips` | Paged trip list for the caller's account, with filtering |
 | `tripDetail` | One trip with its stops, deliveries, assignment and route plan |
 | `activeTrips` | Trips currently in progress, for the live map |
-| `tripTimeline` | Paged event log for a trip |
+| `tripTimelineFeed` | Cursor-paged event log for a trip (`tripTimeline` is the deprecated offset form) |
 | `tripRouteReplay` | Planned route plus recorded positions |
 | `tripReportData`, `tripStopReportData`, `tripTollReportData`, `tripPodReportData` | Paged report datasets consumed by Reporting |
 | `tollStations`, `tollStationDetail`, `tollVehicleClasses`, `transporterTollClasses` | Toll catalog reads |
@@ -237,25 +249,22 @@ The Router and SyncWorker identities hold `TripTracking/Custom` **and nothing el
 
 Reporting drains four paged feeds (500 per page, 100 000-row defensive cap) through `Infrastructure/GraphQLApi/TripReportReader.cs`, backing six catalog reports: `trip-summary`, `trip-detail`, `trip-on-time-performance`, `trip-stop-dwell`, `trip-toll-cost` and `trip-pod-export`. Only on-time-performance and toll-cost support PDF.
 
-Spec 11a added the **measured durations**, which is what makes "how long did loading actually take"
-answerable: `trip-summary` carries `OriginArrivedAt`, `OriginDepartedAt`, `LoadingMinutes`,
-`TransitMinutes` and `TotalMinutes` alongside the planned columns, and `trip-detail` /
-`trip-stop-dwell` carry each stop's `Activity`, so a dwell reads as loading or unloading time rather
-than an anonymous gap.
+`trip-summary` carries the **measured durations** — `OriginArrivedAt`, `OriginDepartedAt`, `LoadingMinutes`, `TransitMinutes`, `TotalMinutes` — alongside the planned columns, and `trip-detail` / `trip-stop-dwell` carry each stop's `Activity`, so a dwell reads as loading or unloading time rather than an anonymous gap.
 
-> These columns are read off **TripManagement's SDL by a separate service**. Republishing one side
-> without the other breaks them, and no smoke test covers it yet — see spec 11b §4.
+> These columns are read off **TripManagement's SDL by a separate service**: republish TripManagement, Reporting and the portal together after changing them (the portal reads `phase`, `phaseDelayed` and `pendingStopCount` too).
 
 ---
 
-## Views
+## Views and read-only mappings
 
 | View | Purpose |
 |---|---|
-| `trip.vw_visible_transporter` | The single source of portal group visibility — joins `app.transporters → app.transporter_group → app.user_group`, so a `User` principal only sees trips for transporters in their groups |
+| `trip.vw_visible_transporter` | The single source of portal group visibility — joins `app.transporters → app.transporter_group → app.user_group` over **active** groups, so a `User` principal only sees trips for transporters in their groups |
 | `trip.vw_users` | Resolves the acting user's account locally from `app.users`, avoiding a cross-service call per request |
 
-TripManagement additionally reads — but never owns or migrates — `geofencing.geofences` and several `app` tables (accounts, account features, transporters, drivers, audit events).
+TripManagement additionally reads — but never owns or migrates (`ExcludeFromMigrations`) — `geofencing.geofences`, `geofencing.geofenceevents`, and the `app` accounts, account features, transporters, staff members, points of interest and audit events.
+
+Schema changes ship as EF migrations in `Infrastructure/TripDB/Migrations`, applied like every other service's (see [Deployment and Operations](Deployment-and-Operations)). Adding the one-vehicle-one-trip index to an old database fails while any vehicle holds two open trips — resolve those (complete, cancel or abort) first.
 
 ---
 
@@ -275,28 +284,15 @@ The portal reaches this service through `REACT_APP_TRIPMANAGEMENT_ENDPOINT`; oth
 
 ### Per-account tuning (`trip-management` feature `ConfigurationJson`)
 
-Edited in the systemadmin account-features panel; every default below is mirrored there, and the
-service falls back to it when a key is absent or malformed.
+Edited in the system-administration account-features panel. The service falls back to the default when a key is absent or malformed (`TripAccountConfigVm`).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `autoLifecycle` | `true` | Account kill switch. `false` = no arming, no auto-start, no auto-completion — the manual flow, unchanged. For fleets without reliable GPS. |
+| `autoLifecycle` | `true` | Account kill switch. `false` = no arming, no auto-start, no auto-completion — the manual flow. For fleets without reliable GPS. |
 | `activationLeadMinutes` | 60 | How long before `PlannedStartAt` a trip becomes armable |
 | `overdueGraceMinutes` | 120 | How long past a planned start before the phase reads `Overdue` |
 | `finalStopCompletionMinutes` | 30 | Dwell at an `Arrived` final stop before dwell-based completion |
-| `backfillLookbackHours` | 24 | How far back an "already in transit" declaration searches Geofencing's visit history |
+| `backfillLookbackHours` | 24 | How far back `declareTripInTransit` searches Geofencing's visit history |
 | `delayThresholdMinutes` | 15 | Past a stop's planned window before `TripDelayed` |
 | `scheduleLeadMinutes` | 60 | Lead window for the `TripStartDue` reminder |
-
-## Deploying a schema change to this service
-
-The `trip` schema has **no `__EFMigrationsHistory`** — it is hand-managed by standing decision. Apply
-`tools/sql/add-zero-touch-lifecycle.sql`: it ends in `ROLLBACK` so the first run proves the
-statements succeed without changing anything; re-run with `COMMIT` to apply.
-
-**Its guard will fire on any database predating spec 11a.** The one-vehicle-one-trip index cannot be
-created while a vehicle holds two open trips, and no pre-11a database satisfies that. The script
-aborts loudly and names the offending vehicles — resolve them (complete, cancel or abort) and re-run.
-
-Republish **TripManagement, Reporting and the portal together**: Reporting reads the measured-duration
-columns off TripManagement's SDL, and the portal reads `phase`, `phaseDelayed` and `pendingStopCount`.
+| `tollMatchToleranceMeters` | 100 | Distance from the route within which a toll station matches |

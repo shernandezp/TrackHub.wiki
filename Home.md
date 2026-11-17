@@ -1,190 +1,110 @@
 # TrackHub
 
-TrackHub is an enterprise **GPS asset-tracking integration platform**. It connects to the web services of multiple GPS tracking providers, retrieves real-time and historical positioning data, and consolidates it into a single, user-friendly interface — so a fleet spread across several tracking vendors is monitored in one place.
+TrackHub is a **GPS asset-tracking integration platform**. It connects to the web services of multiple GPS tracking providers, normalizes their real-time and historical positions into one data model, and gives an organization one live map, one set of geofences, one trip board, one report catalog and one permission model over the whole fleet — whichever vendor each device belongs to.
 
-**This wiki is the complete technical documentation for the platform.** Repository `README` files carry only an overview, setup instructions and repo-specific gotchas; everything architectural lives here. End-user documentation is not here either — it ships inside the portal (see [User Guide](User-Guide)).
+**This wiki is the technical documentation for the platform.** Repository `README` files carry only an overview, setup instructions and gotchas. End-user documentation ships inside the portal (see [User Guide](User-Guide)).
+
+Source: the monorepo [shernandezp/TrackHub](https://github.com/shernandezp/TrackHub) holds every service, the portal, the shared library, the contract suite and the deployment package. The MAUI mobile app is a separate repository (TrackHubMobile).
 
 ---
 
-## 📖 Wiki Index
+## Wiki index
 
 ### Platform
 
 | Page | Description |
 |------|-------------|
-| **[Architecture](Architecture)** | Clean Architecture layers, CQRS mediator pipeline, composition root, tenant scoping, exception handling |
-| **[Technology](Technology)** | Tech stack and versions, PKCE authentication flow, OAuth clients and endpoints |
-| **[Inter-Service Communication](Inter-Service-Communication)** | GraphQL service-to-service calls, caller vs service identity, resilience, batched reads |
-| **[Database](Database)** | PostgreSQL databases, schema ownership, ER diagrams, migration ownership, conventions |
-| **[Security and Identity](Security-and-Identity)** | AuthorityServer + Security API, principal types, token claims, service-client provisioning |
-| **[User Permissions Overview](User-Permissions-Overview)** | RBAC + policy model, resources, actions, permission matrix by screen |
+| **[Architecture](Architecture)** | Monorepo layout, Clean Architecture layers, CQRS pipeline, tenant scoping, composition root, exception mapping |
+| **[Technology](Technology)** | Stack and versions, OAuth clients and flows, API surfaces |
+| **[Inter-Service Communication](Inter-Service-Communication)** | GraphQL service-to-service calls, caller vs service identity, resilience, service-client grants |
+| **[Database](Database)** | Databases, schema ownership, read-only projections, views, conventions |
+| **[Security and Identity](Security-and-Identity)** | AuthorityServer + Security API, principal types, token claims, session revocation, service clients |
+| **[User Permissions Overview](User-Permissions-Overview)** | Role + policy model, resources and actions, default role matrix, screen gates |
 
 ### Services
 
 | Page | Description |
 |------|-------------|
-| **[Manager](Manager)** | Master data, accounts and features, documents, workforce, alerts and notifications, background jobs |
-| **[Telemetry](Telemetry)** | Latest-position projection, position history, operator sync runs and health checks, retention |
-| **[Router](Router)** | Multi-protocol GPS provider integration, sync pipeline, provider capabilities |
+| **[Manager](Manager)** | Master data, accounts and features, groups and staff, documents, alerts and notifications, background jobs |
+| **[Telemetry](Telemetry)** | Latest-position projection, position history, operator sync runs and health checks |
+| **[Router](Router)** | Multi-provider GPS integration, sync pipeline, provider capabilities |
 | **[Adding a Provider](Adding-a-Provider)** | Step-by-step guide for integrating a new GPS provider |
-| **[Geofencing](Geofencing)** | Geofence CRUD (polygons and circles), visit detection, dwell evaluation, alert emission |
-| **[Trip Management](Trip-Management)** | Trips, stops, deliveries, route plans and corridors, tolls, proof of delivery, public tracking |
-| **[Reporting](Reporting)** | Governed report catalog, dataset model, Excel and PDF rendering, limits |
-| **[Common Library](Common-Library)** | What `TrackHubCommon` ships, and how the shared packages are versioned |
-| **[Frontend](Frontend)** | React portal architecture, data-access layering, codegen, i18n, contextual help, status page |
+| **[Geofencing](Geofencing)** | Geofences (polygons and circles), visit detection, dwell evaluation, alerts, local reverse geocoding |
+| **[Trip Management](Trip-Management)** | Zero-touch trip lifecycle, stops and deliveries, routes and corridors, tolls, proof of delivery, public tracking |
+| **[Reporting](Reporting)** | Governed report catalog, datasets, filters, Excel and PDF rendering |
+| **[Common Library](Common-Library)** | What `TrackHubCommon` provides to every service |
+| **[Frontend](Frontend)** | Portal architecture, data-access layering, codegen, i18n, contextual help, status page |
 
 ### Engineering
 
 | Page | Description |
 |------|-------------|
-| **[Deployment and Operations](Deployment-and-Operations)** | Topology, ports and routes, configuration keys, migrations, health and status, background job catalog |
-| **[Testing Strategy](Testing-Strategy)** | Unit, contract and smoke test layers and what each one guarantees |
-| **[Coding Standards](Coding-Standards)** | Dependency rules, required and forbidden patterns, new-feature checklist |
+| **[Deployment and Operations](Deployment-and-Operations)** | Topology, routes, configuration keys, migrations, health, background jobs, retention, rollback |
+| **[Testing Strategy](Testing-Strategy)** | Unit, contract, portal and end-to-end layers and what each guarantees |
+| **[Coding Standards](Coding-Standards)** | Dependency rules, required and forbidden patterns, new-feature checklists |
 
-### 👤 User Guide (non-technical)
+### User Guide
 
-User documentation lives **in the app**: click the Help button (or press F1) on any TrackHub screen for contextual help, a browsable topic index, and search — in English and Spanish. See **[User Guide](User-Guide)** for details.
+User documentation lives **in the app**: the Help button (or F1) on any screen opens contextual help, a topic index and search, in English and Spanish. See **[User Guide](User-Guide)**.
 
 ---
 
-## Platform Overview
+## Architecture at a glance
+
+Eight backend services on **.NET 10**, a **React 19 + TypeScript** portal and a background **SyncWorker**. Services expose **GraphQL**, including for service-to-service calls; REST Minimal APIs are used for file transfer and anonymous endpoints.
 
 ```mermaid
 graph TB
-    subgraph Clients["TrackHub Clients"]
-        direction LR
-        laptop["🖥️ Web Browser"]
-        tablet["📱 Tablet"]
-        phone["📱 Mobile"]
+    web["Portal<br/><i>React 19 + TypeScript</i>"]
+    mobile["Mobile apps"]
+    nginx["nginx<br/><i>SSL termination, path routing</i>"]
+
+    subgraph Backend["Backend services"]
+        auth["AuthorityServer<br/><i>OpenIddict</i>"]
+        sec["Security"]
+        mgr["Manager"]
+        rtr["Router"]
+        tele["Telemetry"]
+        geo["Geofencing"]
+        trip["TripManagement"]
+        rpt["Reporting<br/><i>REST</i>"]
     end
 
-    subgraph TrackHub["TrackHub Platform"]
-        direction LR
-        api["Unified API Layer"]
-    end
+    sync["SyncWorker"]
+    providers["GPS providers"]
+    ors["OpenRouteService"]
+    secdb[("TrackHubSecurity")]
+    db[("TrackHub<br/><i>PostgreSQL + PostGIS</i>")]
 
-    subgraph Providers["GPS Tracking Providers"]
-        p1["Platform 1<br/><i>e.g. GeoTab</i>"]
-        p2["Platform 2<br/><i>e.g. GPS Gate</i>"]
-        p3["Platform 3<br/><i>e.g. Traccar</i>"]
-        pn["Platform N<br/><i>Any Provider</i>"]
-    end
+    web & mobile --> nginx --> auth & sec & mgr & rtr & tele & geo & trip & rpt
 
-    laptop --> api
-    tablet --> api
-    phone --> api
+    rtr & sync --> providers
+    rtr & sync --> mgr & tele & geo & trip
+    mgr --> sec & rtr
+    sec --> mgr
+    geo & trip --> mgr
+    trip --> tele
+    trip --> ors
+    rpt --> mgr & rtr & tele & geo & trip
 
-    api -->|REST / GraphQL / SOAP| p1
-    api -->|REST / GraphQL / SOAP| p2
-    api -->|REST / GraphQL / SOAP| p3
-    api -->|REST / GraphQL / SOAP| pn
+    auth & sec --> secdb
+    mgr & tele & geo & trip --> db
 ```
 
-TrackHub abstracts the complexity of each provider's unique API into a **standardized data model**, so clients always receive consistent position data regardless of the underlying GPS platform.
+See [Inter-Service Communication](Inter-Service-Communication) for what each edge carries.
 
----
+| Service | Protocol | Database | Purpose |
+|---------|----------|----------|---------|
+| **Portal** (`TrackHub.Portal`) | — | — | Live map, trip board, geofences, reports, administration, public status and tracking pages, in-app help (EN/ES) |
+| **AuthorityServer** | OAuth 2.0 / OIDC | TrackHubSecurity | Sign-in, PKCE, client credentials, token issue/refresh/revoke |
+| **Security** | GraphQL | TrackHubSecurity | Users, roles, policies, staff credentials, service-client allowlist |
+| **Manager** | GraphQL + REST | TrackHub (`app`, `map`, `telemetry` DDL) | Master data, accounts and features, groups, staff, documents, alerts and notifications, announcements, report catalog |
+| **Router** | GraphQL + REST | — | GPS provider integration (20 provider protocols) and manual sync |
+| **SyncWorker** | — | — | Background position, device and health synchronization (built from the Router) |
+| **Telemetry** | GraphQL | TrackHub (`telemetry`) | Position storage and history, operator sync runs and health checks |
+| **Geofencing** | GraphQL | TrackHub (`geofencing`) | Geofences, spatial detection, visit events, dwell evaluation, local reverse geocoding |
+| **TripManagement** | GraphQL + REST | TrackHub (`trip`) | Trip planning and zero-touch execution, routes and corridors, tolls, proof of delivery, public tracking links |
+| **Reporting** | REST | — | Governed report catalog: preview, Excel and PDF |
+| **TrackHubMobile** | — | — | .NET MAUI mobile app (separate repository) |
 
-## Architecture
-
-TrackHub is a **microservices platform** built on .NET 10 and React 19, with each service owning a specific domain. Services communicate over **GraphQL**; the Reporting service exposes a **REST Minimal API** for file downloads. See [Architecture](Architecture) for the internal layering of each service and [Inter-Service Communication](Inter-Service-Communication) for how they call each other.
-
-```mermaid
-graph TB
-    subgraph Frontend["Frontend"]
-        web["TrackHub Web<br/><i>React 19 + TypeScript</i>"]
-    end
-
-    subgraph Gateway["Nginx Reverse Proxy"]
-        nginx["SSL Termination<br/>Path-based Routing"]
-    end
-
-    subgraph Backend["Backend Microservices"]
-        auth["AuthorityServer<br/><i>OpenIddict / OAuth 2.0</i>"]
-        sec["Security API<br/><i>GraphQL</i>"]
-        mgr["Manager API<br/><i>GraphQL</i>"]
-        rtr["Router API<br/><i>GraphQL</i>"]
-        geo["Geofencing API<br/><i>GraphQL</i>"]
-        tele["Telemetry API<br/><i>GraphQL</i>"]
-        rpt["Reporting API<br/><i>REST</i>"]
-        trip["TripManagement API<br/><i>GraphQL</i>"]
-    end
-
-    subgraph Workers["Background Services"]
-        sync["SyncWorker<br/><i>Position Sync</i>"]
-    end
-
-    subgraph Data["Data Layer"]
-        db1[("TrackHubSecurity<br/><i>PostgreSQL</i>")]
-        db2[("TrackHub<br/><i>PostgreSQL + PostGIS</i>")]
-    end
-
-    web --> nginx
-    nginx --> auth & sec & mgr & rtr & geo & tele & rpt & trip
-
-    auth --> db1
-    sec --> db1
-    sec -->|GraphQL| mgr
-    mgr --> db2
-    mgr -->|GraphQL| sec
-    mgr -->|GraphQL| rtr
-    rtr -->|GraphQL| mgr
-    rtr -->|GraphQL| tele
-    rtr -->|GraphQL| geo
-    rtr -->|GraphQL| trip
-    geo --> db2
-    geo -->|GraphQL| mgr
-    tele --> db2
-    rpt -->|GraphQL| mgr
-    rpt -->|GraphQL| rtr
-    rpt -->|GraphQL| geo
-    rpt -->|GraphQL| tele
-    rpt -->|GraphQL| trip
-    trip --> db2
-    trip -->|GraphQL| mgr
-    trip -->|GraphQL| tele
-    trip -->|REST| ors["OpenRouteService<br/><i>External</i>"]
-    sync -->|GraphQL| rtr
-```
-
----
-
-## Service Inventory
-
-| Service | Technology | Protocol | Database | Purpose |
-|---------|-----------|----------|----------|---------|
-| **TrackHub** (Frontend) | React 19 + TypeScript, Vite, MUI | — | — | Web portal: live map, dashboards, reports, administration, in-app contextual help (EN/ES) |
-| **AuthorityServer** | .NET 10, OpenIddict | OAuth 2.0 / OIDC | TrackHubSecurity | Identity provider: PKCE authorization, client credentials, token issue/refresh/revoke |
-| **Security** | .NET 10, HotChocolate | GraphQL | TrackHubSecurity | Users, roles, policies, resource/action permissions, service-client allowlist |
-| **Manager** | .NET 10, HotChocolate | GraphQL + REST | TrackHub (`app`, `map`, `telemetry`) | Master data, accounts and features, documents, workforce, alerts and notifications, announcements |
-| **Router** | .NET 10, HotChocolate | GraphQL + REST | — | Multi-protocol GPS provider integration and synchronization dispatch |
-| **Telemetry** | .NET 10, HotChocolate | GraphQL | TrackHub (`telemetry`) | Position storage and history, operator sync runs and health checks, retention purge |
-| **Geofencing** | .NET 10, HotChocolate | GraphQL | TrackHub (`geofencing`) | Geofence CRUD, spatial detection, visit events, dwell evaluation, alert emission |
-| **Reporting** | .NET 10, Minimal APIs | REST | — | Governed report catalog: preview, Excel and PDF generation |
-| **TripManagement** | .NET 10, HotChocolate | GraphQL + REST | TrackHub (`trip`) | Trip planning and execution, route corridors, tolls, proof of delivery, public tracking links |
-| **SyncWorker** | .NET 10 Generic Host | — | — | Background position and device synchronization (built from the Router repository) |
-| **TrackHubMobile** | .NET MAUI | — | — | Driver/operator mobile application (work in progress) |
-
-The Router and Reporting services hold **no database of their own** — they compose data from the services that own it.
-
----
-
-## Shared Library
-
-All backend services depend on **TrackHubCommon**, distributed as local NuGet packages. It provides the custom CQRS mediator and its behavior pipeline, OpenIddict JWT configuration, the GraphQL client factory, authorization and tenant-scope enforcement, domain-event infrastructure, and the cross-service constant catalogs (resources, actions, feature keys, schema and table names). See [Common Library](Common-Library).
-
----
-
-## Key Features
-
-- **Multi-provider integration** — connect any number of GPS providers simultaneously; nine are implemented
-- **Real-time tracking** — live map with device positions, speed, address and status
-- **Geofencing** — polygon and circle zones with entry, exit and dwell detection
-- **Trip management** — multi-stop routes with corridors and toll estimates, real-time deviation detection, proof of delivery, and shareable read-only tracking links
-- **Reporting** — a governed catalog of 30 reports across Operations, GPS, Documents, Workforce, Trips and Administration, with preview, Excel and PDF export
-- **Alerts and notifications** — alert events with in-app, email, webhook and WhatsApp delivery rules, throttling and digests
-- **Document management** — versioned uploads with virus scanning, signatures, sharing and expiration alerts
-- **Workforce** — driver registry, qualifications with expiration scanning, and transporter assignment history
-- **In-app contextual help** — Help button / F1 on every screen, searchable bilingual (EN/ES) topic index shipped with each release
-- **Public status page** — `/status` renders without signing in, reporting per-service health and platform announcements
-- **Multi-tenant** — account isolation enforced centrally in the request pipeline, with hierarchical roles and policies
-- **PKCE authentication** — OAuth 2.0 authorization code flow with PKCE for web, mobile and driver clients
+The Router and Reporting services hold **no database of their own** — they compose data from the services that own it. Every backend service builds on [TrackHubCommon](Common-Library), referenced as source within the monorepo.

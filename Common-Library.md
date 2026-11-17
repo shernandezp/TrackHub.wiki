@@ -1,120 +1,95 @@
 # Common Library
 
-`TrackHubCommon` is the shared foundation every backend service builds on. It ships as **four local NuGet packages**, not project references:
+`TrackHubCommon` is the shared foundation every backend service builds on. It lives in the monorepo and is consumed by **`ProjectReference`** (`$(RepoRoot)TrackHubCommon/src/Common.X/Common.X.csproj`) — services always compile against the source beside them, so a change to Common and its consumers is one commit and breakage is a compile error. There is no version to bump and no package feed to refresh. Each project still declares a `PackageId` (`TrackHubCommon.*`), so `dotnet pack` can produce packages for code outside the repository.
 
-| Package | Contents |
+| Project | Contents |
 |---|---|
-| `TrackHubCommon.Domain` | Constants, enums, cryptography extensions, localization, domain-event primitives |
-| `TrackHubCommon.Application` | The mediator, the behavior pipeline, attributes, testing helpers |
-| `TrackHubCommon.Infrastructure` | EF conventions and interceptors, the GraphQL client factory, `IdentityService` |
-| `TrackHubCommon.Web` | GraphQL server registration, error filters, security scheme transformers |
+| `Common.Domain` | Constant catalogs, enums, cryptography, localization, time-zone helpers, entity and domain-event primitives |
+| `Common.Application` | Pipeline behaviors and attributes, exceptions, paging, background-job and module abstractions, the coverage testing helper |
+| `Common.Infrastructure` | JWT authentication, the GraphQL client factory, `IdentityService`, EF interceptors and conventions, feature-flag and account-status readers, Serilog sink, data protection |
+| `Common.Web` | GraphQL server registration, error filter, exception handler, endpoint groups, CORS, trusted proxies, scheduled-job host |
+| `Common.Pdf` | SkiaSharp-based PDF document builder used by Reporting |
 
-The structure follows [Jason Taylor's Clean Architecture template](https://github.com/jasontaylordev/CleanArchitecture), adapted to TrackHub's needs.
+The mediator itself is the separate `Common.Mediator` NuGet package ([shernandezp/Common.Mediator](https://github.com/shernandezp/Common.Mediator)). MediatR is not used.
 
 Related pages: [Architecture](Architecture) · [Inter-Service Communication](Inter-Service-Communication)
 
 ---
 
-## Domain layer
+## Domain
 
 | Area | What it provides |
 |---|---|
-| **Constants** | `Resources`, `Actions`, `Roles`, `Policies`, `Clients`, `FeatureKeys`, `BackgroundJobKeys`, `Reports`, `SchemaMetadata`, `TableMetadata`, `ColumnMetadata`, `ViewMetadata`, `GroupMetadata` |
-| **Enums** | `ProtocolType`, `AccountStatus`, `AnnouncementSeverity`, and the rest of the cross-service enums |
-| **Cryptography** | BCrypt for user and driver passwords; server-certificate encryption for third-party secrets such as GPS provider credentials. Two mechanisms, chosen per data type. |
-| **Localization** | `ResourceLocalizer` — `GetString(key)` against the ambient request culture, `GetString(key, locale)` for background or per-recipient rendering, and `NormalizeLanguage("es-CO") → "es"` |
+| **Constants** | `Resources`, `Actions`, `Roles`, `Policies`, `Clients`, `FeatureKeys`, `BackgroundJobKeys`, `Reports`, `ReportGrants`, `StaffTypes` and the staff-capability catalogs, `SchemaMetadata`, `TableMetadata`, `ColumnMetadata`, `ViewMetadata`, `GroupMetadata` |
+| **Enums** | `ProtocolType`, `AccountStatus`, `GeofenceType`, `PointOfInterestType`, `GeocodingProviderType` and the other cross-service enums |
+| **Cryptography** | BCrypt for user and staff passwords |
+| **Localization** | `ResourceLocalizer` — `GetString(key)` against the request culture, `GetString(key, locale)` for background or per-recipient rendering, `NormalizeLanguage("es-CO") → "es"` |
+| **Time** | `AccountTimeZone` (IANA id handling) |
 | **Json** | UTC `DateTimeOffset` converters |
-| **Events** | `BaseEvent`, `BaseAuditableEntity`, `AddDomainEvent()` |
+| **Entities** | `BaseEvent`, `BaseAuditableEntity`, `AddDomainEvent()` |
 
-> **The constant catalogs are the contract.** Resource, action, feature-key, schema and table names are never string literals at a call site — a typo there becomes a silent authorization or mapping failure. Adding a constant means repacking (see below).
+> **The constant catalogs are the contract.** Resource, action, feature-key, schema and table names are never string literals at a call site — a typo becomes a silent authorization or mapping failure.
+
+The registries are `static partial class`es, so a module adds its members in a separate partial file instead of editing the core one.
 
 ---
 
-## Application layer
-
-### The mediator
-
-`Common.Mediator` is TrackHub's own CQRS dispatcher — **MediatR is not used and is forbidden**. It provides `IRequest<TResult>` / `IRequest`, `IRequestHandler<,>`, `MediatorDispatcher : ISender, IPublisher`, and `Unit`.
+## Application
 
 ### Behaviors
 
-Registered by `AddApplicationServices(assembly)`. `AddBasicApplicationServices` registers validation and exception handling only, for hosts that do not need the full chain.
+`AddApplicationServices(assembly, isGraphQL)` registers the full pipeline; `AddBasicApplicationServices` registers only exception handling and validation. Order and semantics are on [Architecture](Architecture#behavior-pipeline).
 
 | Behavior | Role |
 |---|---|
-| `LoggingBehavior` | Request lifecycle at Debug; caller name resolution gated on `logger.IsEnabled(Debug)` and on the principal being a user |
-| `ValidationBehavior` / `GraphQLValidationBehavior` | FluentValidation |
-| `AuthorizationBehavior` | `[Authorize]` enforcement through `IIdentityService` |
-| `AccountScopeBehavior` | Fail-closed multi-tenant isolation |
-| `CachingBehavior` | `[Caching]` over `IDistributedCache` |
-| `RateLimitingBehavior` | `[RateLimiting]` token bucket |
+| `LoggingBehavior` | Request lifecycle at Debug |
 | `UnhandledExceptionBehavior` | Catch-all logging |
+| `AuthorizationBehavior` | `[Authorize]` through `IIdentityService` |
+| `AccountScopeBehavior` | Fail-closed tenant isolation |
+| `AccountStatusBehavior` | Blocks non-operational accounts (`[AllowSuspendedAccount]` opts out) |
+| `FeatureFlagBehavior` | `[RequireFeature]`, registered only when the assembly uses it |
+| `RateLimitingBehavior` | `[RateLimiting]` token bucket |
+| `GraphQLValidationBehavior` / `ValidationBehavior` | FluentValidation |
 
-See [Architecture](Architecture#behavior-pipeline) for the ordering and the rules each one enforces.
+### Other abstractions
 
-### Testing helpers
+- `IServiceModule` + `AddDiscoveredModules(assembly, configuration)` — self-registering feature modules.
+- `IScheduledJob` — the contract behind every hosted recurring job; `Common.Web`'s `AddScheduledJob<T>()` hosts it.
+- `PageRequest.Clamp` and `LookupLimits` — the pagination and lookup ceilings (see [Database](Database#pagination)).
 
-`Common.Application.Testing.AccountScopeCoverage` is wired as `AccountScopeCoverageTests` in every service's `Application.UnitTests` project. It fails the build when a request type is neither account-bearing nor explicitly marked, and when `[Caching]` is combined with a caller-scoped or handler-enforced request.
+### Testing helper
+
+`Common.Application.Testing.AccountScopeCoverage` backs the `AccountScopeCoverageTests` in every service's `Application.UnitTests`. It fails the build when a request carrying an entity key (other than a required `AccountId`) declares neither `[AccountScopeEnforcedInHandler]`, `[PlatformScoped]` nor `[AllowCrossAccount]`.
 
 > The gate only sees **wire keys**. Keyless service-called surfaces are invisible to it and must be checked by enumerating the consumers' GraphQL documents. See [Inter-Service Communication](Inter-Service-Communication#batched-cross-service-reads).
 
 ---
 
-## Infrastructure layer
+## Infrastructure
 
 | Component | Role |
 |---|---|
-| `AuditableEntityInterceptor` | Maintains created/modified columns automatically |
+| `AddInfrastructureServices` | JWT bearer validation against the AuthorityServer, interceptors, `TimeProvider`, and (for GraphQL-client hosts) the Identity client, client-credentials token provider, `IGraphQLClientFactory`, `IIdentityService`, account time-zone resolver |
+| `AuditableEntityInterceptor` | Maintains created/modified columns |
 | `DispatchDomainEventsInterceptor` | Publishes domain events **after** successful persistence |
-| `UseUtcTimestamps()` | The EF convention that keeps every timestamp column `timestamp with time zone` |
-| `IGraphQLClientFactory` | The single registration path for every inter-service client — timeouts, header propagation, resilience |
-| `IdentityService` | Centralized identity and permission checks against the Security API, with the 30 s decision cache |
+| `UseUtcTimestamps()` | EF convention that keeps every timestamp `timestamp with time zone` |
+| `AddGraphQLClient` / `AddGraphQLServiceClient` | The single registration path for every inter-service client — timeouts, header propagation, resilience |
+| `IdentityService` | Permission checks against Security, with the 30 s decision cache |
+| `DbFeatureFlagService` / `ManagerFeatureFlagService` | `IFeatureFlagService` over a mapped `app.account_features` projection, or over Manager's GraphQL API (Manager registers its own) |
+| `ManagerAccountOperationalStatusReader` | Account status over Manager's GraphQL API, wrapped by `CachedAccountOperationalStatusService` (Common.Application) for services without a local projection |
+| `AddTrackHubSerilog` | Shared Serilog configuration and the PostgreSQL `logs` sink |
+| `AddTrackHubDataProtection` | Data-protection key ring in PostgreSQL, protected with the OpenIddict certificate |
 
 ---
 
-## Web layer
+## Web
 
-`AddTrackHubGraphQLServer<TQuery, TMutation>(isDevelopment)` is the **single** definition of the platform's GraphQL server configuration: authorization, `AddMaxExecutionDepthRule(15)`, `TrackHubGraphQLErrorFilter`, request options, and the query/mutation types. Per-service extras chain onto the returned builder.
-
-`TrackHubGraphQLErrorFilter` maps the platform's typed exceptions onto stable GraphQL error codes — see [Architecture](Architecture#exception-handling).
-
----
-
-## Versioning
-
-`TrackHubCommon/Directory.Build.props` is the **source of truth** for the version, applied in lockstep to all four packages. The current version is **1.0.12**.
-
-Every consumer tracks the current version:
-
-- the eight service repositories — Manager, Telemetry, Security, Router, Geofencing, Reporting, AuthorityServer, TripManagement — through their `Directory.Packages.props`;
-- **the ServiceContracts harness**, through a direct `PackageReference` in `TrackHub.ServiceContracts.Harness.csproj`. It has no `Directory.Packages.props`, so a props-only sweep misses it and the contract suite then fails to restore.
-
-**Bump every consumer together, and never pin one back.**
-
----
-
-## Repacking the shared packages
-
-When any `TrackHubCommon.*` project changes — a new constant, a new behavior, a contract change — the local packages must be rebuilt and every consumer bumped.
-
-1. **Bump `<Version>`** in `TrackHubCommon/Directory.Build.props`.
-2. **Build, do not pack.** The projects set `GeneratePackageOnBuild=true`, so packages are produced during **`dotnet build`**. `dotnet pack` can package a **stale** DLL, or fail with NU5026 after a clean — it does not reliably recompile.
-3. **Copy the `.nupkg` files** from each `src/Common.*/bin/Debug/` to the local feed and to `TrackHubCommon/NugetPackages/`.
-4. **Purge the global cache** when repacking the *same* version:
-   ```bash
-   rm -rf ~/.nuget/packages/trackhubcommon.*/<version>
-   ```
-   Otherwise consumers restore the previously extracted copy and you get confusing `CS0117 'Resources' does not contain …` errors against code you just wrote.
-5. **Bump and restore every consumer**, including the ServiceContracts harness.
-6. If the change added an authorization **resource**, also add it to `TrackHubSecurity`'s `ApplicationDbContextInitializer` `DefaultResources` — and remember that adding a resource-action row and granting it to a role are [two separate steps](Security-and-Identity#seeding-rules-that-bite).
-
-> Docker image builds pack the packages automatically in a `common` stage, so a deployment does not need a pre-populated feed. A local `dotnet ef` run does — see [Deployment and Operations](Deployment-and-Operations#migrations).
+`AddTrackHubGraphQLServer<TQuery, TMutation>(isDevelopment)` is the **single** definition of the GraphQL server configuration; per-service extras chain onto the returned builder. `TrackHubGraphQLErrorFilter` and `CustomExceptionHandler` map the typed exceptions onto stable codes — see [Architecture](Architecture#exception-handling). `EndpointGroupBase` + `MapEndpoints(assembly)` map REST groups at `/api/{GroupName}`.
 
 ---
 
 ## Gotchas
 
-- **`Common.Domain.Enums` must not be added to Manager's Infrastructure `GlobalUsings`** — its `TransporterType` collides with the `Infrastructure.Entities` table entity of the same name. Import it per file there.
-- `Common`'s default `IFeatureFlagService` is **fail-open** (`AlwaysEnabledFeatureFlagService`, `TryAddScoped`). A service that does not register its own silently ignores every `[RequireFeature]`.
-- `Common`'s `AccountScopeBehavior` is **fail-closed**. The two defaults pull in opposite directions on purpose: a missing tenant scope is a security failure, a missing feature registration is a service-configuration failure that its own tests should catch.
-- Verifying that a constant landed in a built DLL is best done with `grep -a`; `strings` is not always available, and UTF-16 metadata literals defeat it anyway.
+- **`Common.Domain.Enums` must not be added to Manager's Infrastructure `GlobalUsings`** — its `TransporterType` collides with the infrastructure entity of the same name. Import it per file there.
+- **There is no fail-open default for the account-status or feature-flag service.** A host whose pipeline enforces them must register the real implementation, or `PipelineDependencyCheck` stops it at startup.
+- **Adding a resource constant is not enough to authorize it.** It also needs a Security seed contribution and a role or service-client grant — see [Security and Identity](Security-and-Identity#seeding-rules-that-bite).

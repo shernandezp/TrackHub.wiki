@@ -13,54 +13,59 @@ Clean Architecture direction: `Domain ← Application ← Infrastructure ← Web
 | **Allowed** | Web → {Infrastructure, Application, Domain}; Infrastructure → {Application, Domain}; Application → Domain; any layer → `Common.*` of the same or lower tier |
 | **Forbidden** | Domain → {Application, Infrastructure, Web}; Application → {Infrastructure, Web}; Infrastructure → Web |
 
+Package versions live only in the root `Directory.Packages.props`; project files carry `PackageReference` without a version. `TrackHubCommon` is referenced by `ProjectReference`, never as a package.
+
 ---
 
 ## Forbidden patterns
 
-- `DbContext` usage in the Web layer — resolvers, endpoints, controllers.
+- `DbContext` usage in the Web layer.
 - Direct HTTP calls without `IGraphQLClientFactory` or a registered named `HttpClient`.
-- **MediatR** (the project uses the custom `Common.Mediator`) or **AutoMapper** (manual mapping only).
-- Non-async database operations, or a missing `CancellationToken` propagation.
-- Throwing a raw `Exception` — use `NotFoundException`, `ForbiddenAccessException`, `ValidationException`, `TooManyRequestsException`.
+- **MediatR** (the project uses `Common.Mediator`) or **AutoMapper** (manual mapping only).
+- Non-async database operations, or a dropped `CancellationToken`.
+- Throwing a raw `Exception` — use the typed exceptions (`NotFoundException`, `ForbiddenAccessException`, `ValidationException`, `ConflictException`, `TooManyRequestsException`, …).
 - Service locator; static state outside DI; hard-coded connection strings or URLs.
 - Exposing domain entities directly in API responses — use records and DTOs.
-- GraphQL resolvers containing business logic — resolvers only dispatch via `ISender`.
-- **`new Guid(user.Id)` / `Guid.Parse(user.Id)`** — service-client tokens carry a non-GUID subject. Always `Guid.TryParse` and throw `UnauthorizedAccessException` on failure.
-- **`OrderBy` / `ThenBy` applied AFTER projecting into a DTO or Vm record struct.** Npgsql cannot translate an ordering whose key is a member of a constructor-built record struct; it throws at query time and surfaces as *Unexpected Execution Error*. Order on the **entity** columns inside the query expression, so the ordering survives a join. EF InMemory evaluates it client-side and the unit tests pass.
-- **`Distinct()` / `GroupBy()` / set operations over an entity or projection containing a PostgreSQL `json` column** (`transporter_position.attributes`) — `json` has no equality operator (error `42883`). De-duplicate with `EXISTS` or key-based predicates.
-- Re-typing a GraphQL query string in a test — always reference the production `internal const`.
-- `System.DateTime` anywhere in `src` or tests — use `DateTimeOffset.UtcNow`.
-- `[Caching]` on a per-user or per-account query whose scope comes from `IUser` rather than the request.
-- New `.js` / `.jsx` files under `TrackHub/src` — an ESLint guard errors on them.
+- Business logic in GraphQL resolvers or endpoints — they only dispatch via `ISender`.
+- **`new Guid(user.Id)` / `Guid.Parse(user.Id)`** — service-client tokens carry a non-GUID subject. Use `Guid.TryParse` and throw `UnauthorizedAccessException`.
+- **`OrderBy` / `ThenBy` after projecting into a DTO or VM record struct** — order on entity columns inside the query.
+- **`Distinct()` / `GroupBy()` / set operations over a projection containing a `json` column** (`transporter_position.attributes`).
+- `[AllowCrossAccount]` on a request an ordinary user can reach.
+- Re-typing a GraphQL query string in a test — reference the production `internal const`.
+- `System.DateTime` anywhere in `src` or tests — use `DateTimeOffset.UtcNow` or `TimeProvider`.
+- Localized strings in the database or hard-coded in backend code — `.resx` only.
+- New `.js` / `.jsx` files under `TrackHub.Portal/src` — an ESLint guard errors on them.
 
 ---
 
 ## Required patterns
 
-- Commands and queries as `readonly record struct : IRequest<TResult>` with `[Authorize(Resource, Action[, PrincipalTypes])]` where authorization applies; handlers implement `IRequestHandler<,>`; validation via FluentValidation validators.
+- Commands and queries as `readonly record struct : IRequest<TResult>` with `[Authorize(Resource, Action[, PrincipalTypes])]`; handlers implement `IRequestHandler<,>`; validation via FluentValidation validators.
+- Every keyed request declares its tenant scope (`[AccountScopeEnforcedInHandler]`, `[PlatformScoped]` or `[AllowCrossAccount]`) or carries a top-level `AccountId` — the `AccountScopeCoverageTests` gate enforces it.
 - Reader/Writer separation — `I{Entity}Reader` / `I{Entity}Writer` in `Domain/Interfaces`, implementations in `Infrastructure/{DbContext}`, registered **Scoped**.
-- New by-id readers and writers extend the service's `AccountScopedDataAccess` base and call `RequireAccountAccess` / `RequireAccountWriteAccess` on the loaded row's owning account. Never an inline ad-hoc `if`.
+- By-id readers and writers extend the service's `AccountScopedDataAccess` and call `RequireAccountAccess` / `RequireAccountWriteAccess` on the loaded row's owning account.
+- Rows a request writes more than once are loaded `AsTracking()`; rows fetched under the default `NoTracking` are attached before mutation.
 - EF configuration via `IEntityTypeConfiguration<T>`; `BaseAuditableEntity` for audited entities; domain events via `BaseEvent` + `AddDomainEvent()`.
-- DI registration through a `DependencyInjection.cs` extension per layer. **Every service's Application DI must include `services.AddDistributedMemoryCache()`** — `CachingBehavior` resolves `IDistributedCache` for every request type, and a missing registration fails every request with a masked DI error.
-- A service that uses `[RequireFeature]` **must register its own `IFeatureFlagService`** — Common's default is fail-open.
-- GraphQL server registration via `AddTrackHubGraphQLServer<Query, Mutation>(...)`; per-service extras chain on the returned builder.
-- REST endpoints via `EndpointGroupBase` subclasses.
-- Inter-service GraphQL query documents as `internal const string` fields on the client class, with `[assembly: InternalsVisibleTo("TrackHub.ServiceContracts.Tests")]`.
-- Service-identity calls require Security-side seeding: the client name in `security.clients` plus grants in `security.service_client_permissions`.
-- Paged queries return a `…PageVm { Items, TotalCount }` envelope, take `int? Skip` / `int? Take`, clamp through `PageRequest.Clamp` (default 50, max 500), and order by a human column **then** the primary key.
-- Lookup endpoints fetch through `LookupLimits.FetchSize` and validate with `LookupLimits.EnsureWithinCeiling` — fail loudly rather than truncate silently.
+- DI registration through a `DependencyInjection.cs` extension per layer; feature modules may self-register through `IServiceModule`.
+- A service using `[RequireFeature]` registers an `IFeatureFlagService`; every service using the full pipeline registers an `IAccountOperationalStatusService` (startup fails otherwise).
+- GraphQL server registration via `AddTrackHubGraphQLServer<Query, Mutation>(...)`; REST endpoints via `EndpointGroupBase`.
+- Inter-service clients registered through `AddGraphQLClient` / `AddGraphQLServiceClient`; query documents as `internal const string` fields with `[assembly: InternalsVisibleTo("TrackHub.ServiceContracts.Tests")]`.
+- A writer whose target grant no portal role holds uses the service identity (`asService: true`) — and the identity's grant is seeded in a Security `IRbacSeedContribution`.
+- Paged queries return `…PageVm { Items, TotalCount }`, take `int? Skip` / `int? Take`, clamp through `PageRequest.Clamp` (default 50, max 500), and order by a human column **then** the primary key.
+- Lookup endpoints fetch through `LookupLimits.FetchSize` and validate with `LookupLimits.EnsureWithinCeiling`.
 - Delete mutations return the deleted entity's identifier, not a boolean.
 - Index names that would exceed PostgreSQL's 63-character limit get an explicit `.HasDatabaseName(...)`.
-- Provider mappers convert to the canonical `PositionVm` units (speed km/h, decimal degrees, UTC `DateTimeOffset`) and carry a value-correctness unit test.
+- Provider mappers convert to the canonical position units (speed km/h, decimal degrees, UTC `DateTimeOffset`) and carry a value-correctness unit test.
 
 ---
 
 ## Naming
 
-- Assemblies and root namespaces: `TrackHub.{Service}.{Layer}` (repository folder names keep their historical spellings). Consumer clients: `TrackHub.{Service}.Infrastructure.{Target}Api`.
+- Assemblies and root namespaces: `TrackHub.{Service}.{Layer}` (folder names keep their historical spellings). Consumer clients: `TrackHub.{Service}.Infrastructure.{Target}Api`.
 - `{Feature}{Action}Command|Query`, `{Name}Handler`, `{Name}Validator`, `{Entity}Reader|Writer`, `{Entity}Dto` (input) / `{Entity}Vm` (output), `ApplicationDbContext : IApplicationDbContext`, endpoints `{Feature} : EndpointGroupBase`.
-- The cross-service telemetry attribute field is `hourmeter` everywhere. Provider-specific spellings (CommandTrack's `hobbsMeter`) are remapped **only** at the provider model, with `JsonPropertyName`.
-- Resource and action names come from `Common.Domain.Constants` — never string literals.
+- Client-credentials counterparts of propagating clients end in `SystemReader` / `SystemWriter`.
+- The telemetry attribute field is `hourmeter` everywhere; provider-specific spellings are remapped only at the provider model.
+- Resource, action, feature-key, schema and table names come from `Common.Domain.Constants`.
 
 ---
 
@@ -68,69 +73,45 @@ Clean Architecture direction: `Domain ← Application ← Infrastructure ← Web
 
 ```
 Application/{Feature}/Commands|Queries/{Name}.cs
-Infrastructure/{DbContext}/{Entity}Reader|Writer.cs
+Infrastructure/{DbContext}/Readers|Writers/{Entity}Reader|Writer.cs
 Infrastructure/{DbContext}/Configurations/{Entity}Configuration.cs
-Domain/Interfaces|Models/...
+Domain/Interfaces|Models|Records/...
 Web/GraphQL/Query|Mutation/{Feature}.cs
 Web/Endpoints/{Feature}.cs
 {Layer}/DependencyInjection.cs
 ```
 
-**One public class per file.** Two `IEntityTypeConfiguration<T>` classes go in two files. Sanctioned exceptions: the CQRS feature file (a command plus its `{Name}Handler` and `{Name}Validator`), and grouped DTO/Vm contract files holding several related records.
+**One public class per file.** Sanctioned exceptions: the CQRS feature file (a command plus its handler and validator), and grouped DTO/VM contract files holding several related records.
 
 ---
 
 ## New feature checklist — backend
 
-1. Domain entity in `Domain/Models` (inherit `BaseAuditableEntity` where audited).
-2. `I{Entity}Reader` / `I{Entity}Writer` in `Domain/Interfaces`.
-3. EF configuration + `DbSet` + migration (`dotnet ef migrations add`).
-4. Reader and writer implementations, registered Scoped, extending `AccountScopedDataAccess` where by-id.
-5. Command and query record structs with `[Authorize]`, handlers, validators.
-6. GraphQL resolver methods (partial `Query` / `Mutation`) or an `EndpointGroupBase` for REST.
-7. If the feature adds or changes an inter-service call: extract the query to an `internal const`, add the contract test, and seed service-client permissions if the flow runs under a service identity.
-8. If the module ships a report: add the `IReport` (with `GetDatasetAsync`) in Reporting **and** a seeded Manager catalog row with its governance metadata, plus portal `reportList` / `reportDescriptions` i18n keys and a filter strategy.
-9. Run the repository's unit tests **and** `dotnet test TrackHub.IntegrationTests/TrackHub.IntegrationTests.slnx`.
+1. Domain interfaces and records; EF entity + configuration + `DbSet` + migration (`dotnet ef migrations add`) in the owning service.
+2. Reader and writer implementations, registered Scoped, extending `AccountScopedDataAccess` where by-id.
+3. Command and query record structs with `[Authorize]`, tenant-scope declaration, handlers, validators.
+4. GraphQL resolver methods (partial `Query` / `Mutation`) or an `EndpointGroupBase` for REST.
+5. New resource or action pair: add the constant in `Common.Domain.Constants` and an `IRbacSeedContribution` (resource, custom-action resource, role grants, service-client grants) in Security's DBInitializer.
+6. New or changed inter-service call: `internal const` document, contract test (Layer A, plus Layer B for anything enum-bearing or critical), service-identity grant if it runs as a service.
+7. New report: an `IReport` (with its dataset) in Reporting **and** a catalog row — code, category, required feature, manager-only flag, PDF support, filter definitions — in a Manager `IReportCatalogContribution`, plus portal `reportList` / `reportDescriptions` i18n keys.
+8. `dotnet build TrackHub.slnx`, the service's tests, and `dotnet test TrackHub.IntegrationTests`.
 
 ## New feature checklist — frontend
 
-1. Portal work is TypeScript (`strict`); new `.js` / `.jsx` under `TrackHub/src` is forbidden.
+1. TypeScript (`strict`) only.
 2. Data access is layered — components never call the network directly:
-   `src/api/<backend>/<domain>Operations.ts` (documents via the generated `graphql()` tag, values as **variables only**) → `src/api/<backend>/<domain>.ts` (typed functions that throw `ApiError`) → `src/queries/<domain>.ts` (TanStack Query hooks owning cache keys and invalidation). REST file endpoints go through `src/api/core/restClient.ts`; endpoint URLs live **only** in `src/api/core/endpoints.ts`.
-3. After any backend GraphQL surface change: run the contract tests (which re-export the SDLs), then `npm run codegen`. `npm run typecheck && npm test && npm run build` is the gate.
-4. i18n keys are compile-checked — add them to **both** `locales/en.json` and `locales/es.json`. Dynamic keys cast at the key expression only.
-5. **Escape everything interpolated into a map popup.** Leaflet `bindPopup`/`bindTooltip` and the Google InfoWindow assign via `innerHTML`, so React's escaping does not apply — use `escapeHtml` (`src/utils/htmlUtils.ts`).
+   `src/api/<backend>/<domain>Operations.ts` (documents via the generated `graphql()` tag, values as **variables only**) → `src/api/<backend>/<domain>.ts` (typed functions that throw `ApiError`) → `src/queries/<domain>.ts` (TanStack Query hooks owning cache keys and invalidation). REST goes through `src/api/core/restClient.ts`; endpoint URLs live **only** in `src/api/core/endpoints.ts`.
+3. After a backend GraphQL change: run the contract tests (which re-export the SDLs), then `npm run codegen`. `npm run typecheck && npm test && npm run build` is the gate.
+4. i18n keys are compile-checked — add them to **both** `src/locales/en.json` and `src/locales/es.json`.
+5. Escape everything interpolated into a map popup with `escapeHtml` (`src/utils/htmlUtils.ts`) — Leaflet popups and the Google InfoWindow assign via `innerHTML`.
 6. `datetime-local` ⇄ UTC goes through `toDateTimeLocalInput` / `fromDateTimeLocalInput` (`src/utils/dateUtils.ts`). Assert the round-trip property, never a literal.
-7. Argon components and controls export **real** prop interfaces — import and use them directly. Never re-introduce local prop-slice interfaces or `as unknown as` boundary casts at call sites; if a control lacks a prop you must pass, widen the **control's** exported prop type. Theme extensions live in `src/types/mui-theme.d.ts`.
-8. If the change adds or renames a screen, update the help topic's `screens:` frontmatter — `build-help.mjs` validates the mapping in both directions and will fail the build.
+7. Argon components and controls export **real** prop types — use them directly. No local prop-slice interfaces or `as unknown as` casts at call sites; widen the control's exported type instead. Theme extensions live in `src/types/mui-theme.d.ts`.
+8. Gate destructive controls with `usePermissions().can(resource, action)`; hide feature-gated widgets with `useFeatures().isFeatureEnabled` instead of calling and catching `FEATURE_DISABLED`.
+9. A new or renamed screen updates the help topic's `screens:` frontmatter — `build-help.mjs` validates the mapping in both directions.
 
 ---
 
 ## Dependency versions
 
-- **TrackHubCommon** — `TrackHubCommon/Directory.Build.props` is the source of truth. Every consumer tracks the current version: the eight service repositories through `Directory.Packages.props`, and the ServiceContracts harness through a direct `PackageReference` that a props-only sweep misses. Bump every consumer together; **never pin one back.**
-- **HotChocolate 16.5**, **ASP.NET Core / EF Core 10.0** across all repositories, including `Tools.McpExtractor` (which pins EF Core directly and must move with the stack).
 - **Prefer latest.** A newly introduced component is never pinned back; scope or disable a lagging tool instead.
-
----
-
-## Review policy
-
-Before reporting a finding — code review, security review, audit — check the workspace's `system-context/findings.md` and `system-context/rules.md`. In particular:
-
-- **Committed generic development secrets are intentional.** Seeded OAuth client secrets, sample `appsettings`, `.env` examples and DBInitializer seed data are kept in-repository so the multi-service dev environment stands up without manual secret plumbing; production overrides them through environment variables. Do not flag these. Only flag committed **real** production or third-party credentials.
-- Entity placement, duplicated entity shapes across DbContexts, and the shared Manager/Geofencing database are **documented decisions**, not defects.
-- Open findings live only in `findings.md`. When you fix one, remove it there — and note the decision if it was accepted rather than fixed.
-
----
-
-## Keeping the context current
-
-The workspace's `system-context/` holds machine-generated catalogs alongside hand-maintained documents:
-
-1. `dotnet run` from `tools/Tools.McpExtractor` — regenerates `root.json`, `database.json`, `api.json`, `domain.json`, `auth.json`, `dtos.json`, `common.json`, `topology.json`.
-2. `node tools/extract-frontend.js` — regenerates `frontend.json`.
-3. Hand-update `architecture.md`, `rules.md` and `findings.md`.
-4. Verify the JSON parses and spot-check that new services and operations appear.
-
-**And update this wiki.** It is the platform's technical documentation of record — repository `README` files carry only an overview, setup and gotchas.
+- Bump the shared stack in `Directory.Packages.props` once — every project follows. Current versions are on [Technology](Technology#versions).

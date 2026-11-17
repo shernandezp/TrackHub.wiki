@@ -1,12 +1,20 @@
 # Adding a GPS Provider to the Router
 
-This guide is for developers integrating a new GPS tracking platform ("provider") into TrackHub. A provider is a self-contained class library inside the Router solution that translates one external API into the Router's uniform contracts.
+This guide is for developers integrating a new GPS tracking platform ("provider") into TrackHub. A provider is a self-contained class library under `TrackHubRouter/src/Infrastructure/{Protocol}` that translates one external API into the Router's uniform contracts.
 
 Providers are **compiled in, activated by configuration**: every provider project ships with the Router, and `AppSettings:Protocols` decides which ones register at startup. There is no runtime plugin loading — a misconfigured or missing provider fails **at startup**, loudly, on purpose.
 
-Existing providers to crib from: **Traccar** (simplest — static Basic-auth header, and the recommended template), Samsara / Flespi / GpsGate (static token header), Wialon / Navixy (login → cached session id), Geotab (vendor SDK, cached session), CommandTrack / Protrack (bearer token with absolute expiry, persisted back to Manager).
+Existing providers to crib from:
 
-Related pages: [Router](Router) · [Common Library](Common-Library#repacking-the-shared-packages)
+| Auth model | Providers |
+|---|---|
+| Static header or query key | **Mapon**, TrustTrack, GpsTrackit, Motive (simplest — good templates), Traccar / Cartrack (Basic auth), Samsara, Flespi, GpsGate |
+| Login → cached session | Wialon, Navixy, Pegasus, Mettax |
+| Token with absolute expiry, persisted back to Manager | CommandTrack, Protrack, Tracksolid, RedGps, Plaspy |
+| Vendor SDK | Geotab |
+| Strict request pacing | RedGps, GpsTrackit (`RequestPacing`), Webfleet (`CredentialGate`) |
+
+Related pages: [Router](Router)
 
 ---
 
@@ -17,40 +25,42 @@ A provider implements up to three interfaces from `TrackHub.Router.Domain.Interf
 | Class name | Interface | Used by |
 |---|---|---|
 | `DeviceReader` | `IExternalDeviceReader` | Device-catalog sync (SyncWorker + manual "sync now") |
-| `PositionReader` | `IPositionReader` | Position sync loop + on-demand position queries |
-| `ConnectivityTester` | `IConnectivityTester` | 1-minute health PING loop + the operator "ping" button |
+| `PositionReader` | `IPositionReader` | Position sync loop + on-demand position and history queries |
+| `ConnectivityTester` | `IConnectivityTester` | Health loop + the operator "ping" button |
 
-Registering at least one of the three passes startup validation. **The two capabilities clients actually depend on are real-time positions and position history** (both on `IPositionReader`); the rest supports the platform's own plumbing — catalog reconciliation and health monitoring.
+### The descriptor
 
-### Capability declaration
+Each provider assembly ships exactly one `ProviderDescriptor : IProviderDescriptor` in its root namespace:
 
-Each provider assembly ships exactly one `ProviderDescriptor` class implementing `IProviderDescriptor` in its root namespace, declaring the protocol, a display name, and a `ProviderCapability` flags value over `RealTimePositions`, `PositionHistory`, `DeviceCatalog` and `ConnectivityPing`. The runtime capability catalog (`IProviderCapabilityCatalog`) is assembled at startup from the discovered descriptors, plus `None` placeholders for reserved enum values with no assembly.
+| Member | Required | Meaning |
+|---|---|---|
+| `Protocol` | ✅ | The `ProtocolType` value |
+| `DisplayName` | ✅ | The name the portal shows |
+| `Capabilities` | ✅ | `ProviderCapability` flags over `RealTimePositions`, `PositionHistory`, `DeviceCatalog`, `ConnectivityPing` |
+| `MinPositionIntervalSeconds` | | The API's limit on polling one account (default 0). The automatic position loop never polls faster; the portal shows it |
+| `CredentialFields` | | Which of `Username`, `Password`, `Key`, `Key2` the provider uses (default all). The portal credential form shows only these |
+| `DefaultUri` | | The provider's single public endpoint, pre-filled in the form; leave null when the URL is per customer or region |
 
-This catalog is the **client-facing truth**. The `providerCapabilities` GraphQL query exposes it (it is also the portal's provider list — there is no client-side protocol table to maintain), and a request for an undeclared capability fails with the typed error `PROVIDER_CAPABILITY_NOT_SUPPORTED` (`ProviderCapabilityNotSupportedException`), whose message attributes the limitation to the GPS provider. That is never a masked server error a paying client would read as a TrackHub defect, and never confused with `FEATURE_DISABLED` (TrackHub account gating).
+The descriptors build the runtime `IProviderCapabilityCatalog`, which is the **client-facing truth**: the `providerCapabilities` query is the portal's provider list, so there is no client-side protocol table to maintain. A request for an undeclared capability fails with `PROVIDER_CAPABILITY_NOT_SUPPORTED` (`ProviderCapabilityNotSupportedException`), whose message attributes the limitation to the GPS provider — never a masked server error, never confused with `FEATURE_DISABLED`.
 
-If the provider's API genuinely lacks position history — GpsGate is the precedent — declare the descriptor **without** `PositionHistory` and implement `GetPositionAsync(from, to, …)` as a stub that throws `ProviderCapabilityNotSupportedException`. Callers check the catalog first; the stub is defense in depth.
+Startup cross-checks the declaration against the reader classes actually present. **History is the only capability a shipped `PositionReader` may leave undeclared**: implement `GetPositionAsync(from, to, …)` as a stub that throws `ProviderCapabilityNotSupportedException` (GpsGate is the precedent). Any other mismatch — a declared capability with no reader, or an implemented reader the descriptor hides — throws. A *history-only* provider is not representable: shipping a `PositionReader` requires `RealTimePositions`.
 
-**History is the only capability a shipped `PositionReader` may stub out.** Startup cross-checks every other declaration against the reader classes actually present in your assembly and throws on any mismatch — a declared capability with no backing reader, or an implemented reader the descriptor hides. A consequence worth knowing: a *history-only* provider (history but no real-time reads) is not currently representable — shipping a `PositionReader` requires declaring `RealTimePositions`.
+> **Credential fields carry no `Token`.** The portal form and Manager's credential inputs collect `Uri`, `Username`, `Password`, `Key`, `Key2` only (finding **PV-08**). Design the credential mapping around those; a provider that needs a static token reads it from `Key`.
 
 ### Partial providers
 
-A provider may ship **without** a `DeviceReader` or `ConnectivityTester` — some APIs simply have no device-catalog or ping-friendly operation. Omit the class *and* omit the capability from the descriptor; the two must agree. The pipeline then treats the gap as a declared limitation, not a failure:
-
-- the background device-sync, health-probe and position loops **skip the operator quietly** for the missing capability — no FAILED sync runs, no OFFLINE health marks, no recurring alerts;
-- the user-triggered surfaces (manual "sync now", the operator ping button) fail with `PROVIDER_CAPABILITY_NOT_SUPPORTED`, naming the provider.
-
-For a catalog-less provider, devices are registered manually in the portal. Which `DeviceTransporterVm` field keys your provider — `Identifier` (numeric id), `Serial` (IMEI) or `Name` (plate/label) — is a per-provider convention you define; document it on the reader base class so operators know what to enter when creating devices by hand.
+A provider may ship **without** a `DeviceReader` or `ConnectivityTester`. Omit the class *and* the capability; the two must agree. The background loops then skip the operator quietly for that capability (no FAILED runs, no OFFLINE marks), while manual "sync now" and ping fail with `PROVIDER_CAPABILITY_NOT_SUPPORTED`. Devices of a catalog-less provider are registered by hand (`registerManualDevice`); document on the reader base which `DeviceTransporterVm` field — `Identifier`, `Serial` (IMEI) or `Name` — keys the provider.
 
 ### Shared semantics
 
-- **`Protocol` property** — return your `ProtocolType` enum value. The registries resolve readers keyed by this value; a mismatch with the enum or config spelling is caught at startup.
-- **`Init(CredentialTokenDto credential, CancellationToken ct)`** — called before *every* batch of calls: each sync cycle, each query, each ping. It receives the operator's **decrypted** credential (`Uri`, `Username`, `Password`, optional `Key` / `Key2` / `Token` plus expirations — which field carries what is a per-provider convention you define). `Init` must:
-  - build the `HttpClient` through `ICredentialHttpClientFactory` — **never `new HttpClient()`**; the factory applies the hardened named client (auto-redirect disabled, 30 s timeout) — and hand it to `IHttpClientService.Init`;
-  - **be cheap on repeat calls.** If your provider requires a login round-trip, cache the session artifact in `IProviderSessionStore` (see §3). `Init` runs for every operator on every cycle; an unconditional login is the difference between N cheap in-memory hits and N provider logins per minute at fleet scale.
-- **Readers are keyed-transient and stateless between operators.** A new reader instance is constructed per lookup, so instance fields set in `Init` are safe. Anything shared across instances — the session store — must be thread-safe.
-- **Errors must throw, never degrade to empty results.** If your provider reports failures as HTTP 200 with an error payload (Wialon and Navixy both do), detect it and throw `InvalidOperationException` carrying the provider error code.
+- **`Protocol` property** — return your `ProtocolType` value. Readers are resolved keyed by it.
+- **`Init(CredentialTokenDto credential, CancellationToken ct)`** — called before *every* batch of calls (each sync cycle, query, ping) with the operator's **decrypted** credential. `Init` must:
+  - build the `HttpClient` through `ICredentialHttpClientFactory` — **never `new HttpClient()`**; the factory sets the base address, disables auto-redirect and applies the 30 s timeout — and hand it to `IHttpClientService.Init`;
+  - **be cheap on repeat calls**: cache any login artifact (§3). `Init` runs for every operator on every cycle.
+- **Readers are keyed-transient**, so instance fields set in `Init` are safe; anything shared across instances must be thread-safe.
+- **Errors must throw, never degrade to empty results.** If the provider reports failures as HTTP 200 with an error payload (Wialon, Navixy, Webfleet, Mettax all do), detect it and throw with the provider's error code.
 
-> A swallowed error becomes a "successful" sync of 0 positions — **the worst failure mode in this pipeline**, because it silently stops position flow while Health stays green. The sync pipeline converts thrown exceptions into a FAILED sync run, a `GpsOperatorPositionSyncFailed` alert, and operator backoff.
+> A swallowed error becomes a "successful" sync of 0 positions — **the worst failure mode in this pipeline**, because it silently stops position flow while Health stays green.
 
 ### `IPositionReader`
 
@@ -60,10 +70,12 @@ Task<IEnumerable<PositionVm>> GetDevicePositionAsync(IEnumerable<DeviceTransport
 Task<IEnumerable<PositionVm>> GetPositionAsync(DateTimeOffset from, DateTimeOffset to, DeviceTransporterVm device, CancellationToken ct);
 ```
 
-- The plural overload is the sync-loop hot path — prefer **one batched provider call** over per-device calls whenever the API allows it.
-- The `from`/`to` overload serves position history. Timestamps are UTC `DateTimeOffset` everywhere; convert at the provider boundary only.
-- **Units contract** for `PositionVm`: speed in **km/h**, mileage in km, temperature in °C. **Verify what the provider actually emits against a live instance — do not guess conversions.** (Traccar, for example, likely emits knots. An unverified conversion is worse than a documented raw value.)
-- **Attributes**: the five promoted fields — ignition, satellites, mileage, hourmeter, temperature — are strongly typed on `AttributesVm`; every other provider signal goes into the open `Extra` bag, built with `Domain.Helpers.AttributesExtra`. **Never add a cross-service schema field for a provider-specific signal.** Attribute naming on the wire is TrackHub's, not the provider's — remap vendor spellings at your boundary (CommandTrack's `hobbsMeter` becomes `[JsonPropertyName("hobbsMeter")]` on a property named `Hourmeter`).
+- The plural overload is the sync-loop hot path — prefer **one batched provider call**. When the API only reads one device at a time, use `ProviderConcurrency.ReadEachDeviceAsync`: bounded parallelism (6), gives up after 3 failures with nothing read, and throws `PartialPositionReadException` carrying what it did read — recorded as `PARTIALLY_SUCCEEDED`.
+- The history overload must honour the provider's maximum window: split with `TimeWindows.Split`. When the provider reads an undated range in its own zone, pad by `TimeWindows.LargestUtcOffset` and filter by each point's own timestamp.
+- Drop points without a fix with `GpsFix.IsValid` (missing or 0,0 coordinates).
+- **Units contract** for `PositionVm`: speed in **km/h**, timestamps UTC `DateTimeOffset`. **Verify what the provider emits against a live instance — do not guess conversions**; record unverified assumptions as a finding.
+- **Attributes**: the five promoted fields — ignition, satellites, mileage, hourmeter, temperature — are typed on `AttributesVm`; every other provider signal goes into the `Extra` bag via `Domain.Helpers.AttributesExtra`. **Never add a cross-service schema field for a provider-specific signal.** Remap vendor spellings at your model.
+- JSON from loosely typed APIs: `LenientBoolConverter` / `LenientDoubleConverter` accept numbers or strings.
 
 ### `IExternalDeviceReader`
 
@@ -73,7 +85,7 @@ Task<IEnumerable<DeviceVm>> GetDevicesAsync(IEnumerable<DeviceTransporterVm> dev
 Task<IEnumerable<DeviceVm>> GetDevicesAsync(CancellationToken ct);
 ```
 
-The parameterless overload returns the provider's full device catalog. It feeds the device-sync loop that reconciles Manager's catalog, guarded per-operator by `IOperatorSyncLock` and cached by `IDeviceCatalogCache`.
+The parameterless overload returns the full catalog for device reconciliation. Map with a `DeviceMapperBase<TDevice>` subclass (`Domain/Mappers`): implement `Serial` and `Name` (and optionally `Identifier`, `ProviderDisplayName`, `IsCatalogued`); the base matches catalog entries to existing assignments by key.
 
 ### `IConnectivityTester`
 
@@ -81,33 +93,34 @@ The parameterless overload returns the provider's full device catalog. It feeds 
 Task Ping(CredentialTokenDto credential, CancellationToken ct);
 ```
 
-`Ping` **must perform a real provider round-trip** — `Init` plus one minimal authenticated call (list one device, fetch server info). With session caching, `Init` alone may be a pure in-memory hit, which would turn the health monitor into a no-op reporting HEALTHY while the provider is down.
-
-Success and failure of every ping and device-sync attempt is recorded as a health observation (`DEVICE_SYNC`, HEALTHY/OFFLINE) that drives the operator Health status in the portal.
+`Ping` **must perform a real provider round-trip** — `Init` plus one minimal authenticated call. With session caching, `Init` alone may be a pure in-memory hit, which would turn the health monitor into a no-op reporting HEALTHY while the provider is down.
 
 ---
 
-## 2. The three alignment points
+## 2. The alignment points
 
-Registration (`ProtocolRegistrationExtensions`, called from `AddCommonContext`) resolves everything by convention. Three things must line up — names are matched case-insensitively:
+Registration (`ProtocolRegistrationExtensions`, called from `AddCommonContext`) resolves everything by convention, case-insensitively. Everything below must line up:
 
 | # | Where | What |
 |---|---|---|
-| 1 | `TrackHubCommon` → `Common.Domain/Enums/ProtocolType.cs` | The enum value (e.g. `Wialon = 8`) |
-| 2 | The provider assembly | `AssemblyName` + `RootNamespace` = `TrackHub.Router.Infrastructure.{Protocol}`; reader classes named exactly `DeviceReader` / `PositionReader` / `ConnectivityTester` with `Protocol` returning the enum value; one `ProviderDescriptor` whose capabilities match the shipped readers (§1) |
-| 3 | `AppSettings:Protocols` (Web **and** SyncWorker `appsettings.json`) | The enum spelling listed |
+| 1 | `TrackHubCommon/src/Common.Domain/Enums/ProtocolType.cs` | The enum value, plus its case in `TrackHubCommon/tests/Common.Domain.Tests/Enums/EnumTests.cs` |
+| 2 | The provider assembly | `AssemblyName` + `RootNamespace` = `TrackHub.Router.Infrastructure.{Protocol}`; readers named exactly `DeviceReader` / `PositionReader` / `ConnectivityTester`; one `ProviderDescriptor` matching them |
+| 3 | `AppSettings:Protocols` | The enum spelling, in **both** `src/Web/appsettings.json` and `src/SyncWorker/appsettings.json` |
+| 4 | Manager | A migration: `ck_operators_protocoltype` is generated from the enum (`EnumColumn.Check<ProtocolType>`), and the `protocoltype` column comment lists the values. Without it, creating an operator with the new protocol violates the check constraint |
+| 5 | Build | The project in `TrackHub.slnx` and `TrackHubRouter/TrackHub.Router.slnx`, and a `ProjectReference` in `src/Infrastructure/Common/Common.csproj` (that is what puts the DLL in the Web and SyncWorker output) |
+| 6 | Deployment | A `COPY` of the `.csproj` in `TrackHub.Deployment/docker/Dockerfile.router` **and** `Dockerfile.syncworker` (restore layer), and the protocol in both lists of `scripts/generate-appsettings.sh` |
 
-Any mismatch fails at startup with a message naming the protocol: unknown enum value, missing assembly, an assembly with no matching reader types, a missing descriptor, or a capability declaration that does not match the readers. An operator whose `ProtocolTypeId` has no registered reader gets `ProtocolNotSupportedException` naming the protocol, not a masked error.
+Mismatches in 1–3 fail at startup with a message naming the protocol. Mismatches in 4–6 fail later — at operator creation, image build or in deployed config — so check them explicitly.
 
-> Casing may drift between config, enum and namespace (`GeoTab` ↔ `Geotab`) — resolution is case-insensitive — but keep new providers consistent: folder, project, assembly and namespace should all carry the same name as the enum value.
+> Keep folder, project, assembly and namespace spelled like the enum value. Casing drift (`GeoTab` ↔ `Geotab`) resolves, but do not add more.
 
-`Mettax = 10` is **reserved** in the enum with no provider assembly: `ProtocolRegistrationExtensions.ReservedDescriptors` supplies its `None`-capability placeholder so the capability catalog stays complete. Configuring it throws at startup until someone builds the project (and removes it from the reserved list).
+Optional: if the provider names the generic credential fields differently (appKey, API secret, account name …), add labels to `PROVIDER_FIELD_NAMES` in the portal's `gpsintegration/components/operators/CredentialDialog` and the `credential.providers.{Protocol}.*` keys in **both** `en.json` and `es.json`.
 
 ---
 
-## 3. Session and token caching
+## 3. Sessions, tokens and pacing
 
-The singleton `IProviderSessionStore` (registered in `AddCommonContext`) keeps one session artifact per credential, so repeated `Init` calls do not re-authenticate:
+The singleton `IProviderSessionStore` keeps one session artifact per credential, fingerprinted by the **full credential value**, so a rotated password or key is automatically a miss:
 
 ```csharp
 bool TryGet(CredentialTokenDto credential, out string session);
@@ -115,30 +128,33 @@ void Set(CredentialTokenDto credential, string session, TimeSpan timeToLive, boo
 void Invalidate(Guid credentialId);
 ```
 
-Entries are fingerprinted by the **full credential value**, so a rotated password or token is automatically a cache miss — never a stale session.
+Do not call it directly for login flows — use the `ProviderSessions` extensions, which add what every provider got wrong at least once:
 
-Pick the pattern matching your provider's auth model:
+| Helper | Use for |
+|---|---|
+| `sessionStore.AcquireAsync(scope, credential, rejectedSession, create, ct)` | Login → session/token. Serializes logins per credential (`CredentialGate`), returns the cached value, and on a **rejected** session (pass the value the provider just refused) either adopts the session another reader just issued or logs in once more. `create` returns a `ProviderSessionGrant(value, ttl, sliding)` |
+| `sessionStore.AcquireReusingStoredTokenAsync(...)` | Tokens with an absolute expiry that are also persisted to the Manager credential (`ICredentialWriter.UpdateTokenAsync`): a still-live stored token is reused instead of logging in |
+| `ProviderSessions.ExpiringAt(value, expiresAt)` | A non-sliding grant expiring one minute before the provider's expiry |
+| `RequestPacing.RunAsync(scope, credentialId, minInterval, request, ct)` | APIs that require a minimum gap between any two requests |
+| `CredentialGate.RunAsync(scope, credentialId, work, ct)` | APIs that forbid overlapping requests on one credential |
 
 | Auth model | Pattern | Example |
 |---|---|---|
-| Static header (Basic auth, permanent API token) | No caching needed — `Init` is already free | Traccar, Samsara, Flespi, GpsGate |
-| Login → inactivity-timeout session | `TryGet` in `Init`; on a miss, log in and `Set` with a **sliding** TTL below the provider's inactivity timeout. On an invalid-session error mid-call: `Invalidate`, re-login, **retry once**, then throw | Wialon (sid, 4 min sliding), Navixy (hash, 30 min sliding) |
-| Vendor SDK with session id | Cache the SDK session id. On a hit, construct the SDK client with password **and** session id so the SDK self-heals an expired session; persist the current id after successful calls | Geotab |
-| Bearer token with absolute expiry | The durable copy already lives on the Manager credential (`ICredentialWriter.UpdateTokenAsync`); `Set` with a **non-sliding** TTL of `expiry − now − margin` as an in-process fast path | CommandTrack, Protrack |
+| Static header / key | No caching — `Init` is already free | Mapon, Motive, Traccar |
+| Inactivity-timeout session | `AcquireAsync` with a **sliding** TTL below the provider's timeout; on an invalid-session error call it again with the rejected value, retry **once**, then throw | Wialon (4 min), Navixy (30 min), Pegasus (50 min), Mettax (3 h) |
+| Absolute-expiry token | `AcquireReusingStoredTokenAsync` + persist the new token to Manager | CommandTrack, Protrack, Plaspy, RedGps (Tracksolid does the same by hand with `AcquireAsync`) |
+| Vendor SDK | Cache the SDK session id; construct the client with password **and** session id so it self-heals | Geotab |
 
-Rules regardless of pattern:
-
-- The retry-once-on-invalid-session logic lives in the provider base class (`WialonReaderBase.PostAsync`, `NavixyReaderBase.PostNavixyAsync`) so readers stay oblivious. Copy that shape.
-- **Never let a cached session weaken error semantics**: a second failure after re-login must throw, and `Ping` must still round-trip (§1).
-- The store is in-process, matching the single-instance SyncWorker deployment — the same assumption as `IOperatorSyncLock` and `ExecutionIntervalManager`. If the worker is ever scaled out, session caching degrades gracefully (each instance logs in once); there is no correctness issue.
+- **Never let a cached session weaken error semantics**: a second failure after re-login must throw, and `Ping` must still round-trip.
+- Retry only what means "session expired" (typically 401 or the provider's session error code). A 429 must surface — some providers ban clients that keep calling.
+- All of this is in-process, matching the single-instance SyncWorker. Pacing is **not** shared between the Web host and the SyncWorker (finding **PV-02**); size `MinPositionIntervalSeconds` with headroom for on-demand reads, device sync and health pings.
 
 ---
 
 ## 4. Step by step
 
-1. **Enum value** — add `{Protocol} = N` to `ProtocolType` in **TrackHubCommon** (`src/Common.Domain/Enums/ProtocolType.cs`), then repack and bump the Common packages across consumers. This is additive and non-breaking. See [Common Library](Common-Library#repacking-the-shared-packages).
-
-2. **Project** — create `src/Infrastructure/{Protocol}/{Protocol}.csproj`:
+1. **Enum value** — add `{Protocol} = N` to `ProtocolType` and its `EnumTests` case. TrackHubCommon is a `ProjectReference`, so there is no package to repack.
+2. **Project** — `src/Infrastructure/{Protocol}/{Protocol}.csproj`:
 
    ```xml
    <Project Sdk="Microsoft.NET.Sdk">
@@ -152,34 +168,24 @@ Rules regardless of pattern:
    </Project>
    ```
 
-   `TargetFramework`, nullable and warnings-as-errors come from `Directory.Build.props`.
+   `TargetFramework`, nullable and warnings-as-errors come from `Directory.Build.props`. Add `InternalsVisibleTo("Infrastructure.UnitTests")` if tests need internal models.
+3. **Implement** — `{Protocol}ReaderBase` (Init, auth, shared HTTP helpers), `DeviceReader`, `PositionReader`, `ConnectivityTester`, `ProviderDescriptor`, `Models/` (provider DTOs, `internal`) and `Mappers/` (a `DeviceMapperBase` subclass and a static position mapper — mapping is manual, there is no AutoMapper).
+4. **Wire** alignment points 3–6 (§2).
+5. **Tests** — in `tests/Intfrastructure.UnitTests` (the folder name carries a historical typo): `{Protocol}PositionMapperTests`, `{Protocol}PositionReaderTests` and, when shipped, `{Protocol}DeviceReaderTests`, deriving from `PositionReaderTestsBase<T>` / `DeviceReaderTestsBase<T>` (mocks for `ICredentialHttpClientFactory`, `IHttpClientService` and `IProviderSessionStore`). Cover mapping and units, empty results, error payloads (must throw), history windowing, and the re-login-and-retry path. `ProtocolRegistrationExtensionsTests.EveryProtocolTypeValue_IsRegistrable` fails automatically if an enum value has no registrable assembly.
+6. **Verify** — `dotnet build TrackHub.slnx` and `dotnet test TrackHubRouter/TrackHub.Router.slnx` from the monorepo root; start the Web project (startup throws if points 1–3 are off); then create an operator with the new protocol and use **Ping** and **Sync now** in the portal against a live account.
 
-3. **Implement** — `{Protocol}ReaderBase` (Init, auth, session caching, shared HTTP helpers), `DeviceReader`, `PositionReader`, `ConnectivityTester`, `Models/` (provider DTOs, `internal`) and `Mappers/` (static extension methods to `DeviceVm` / `PositionVm` — mapping is manual, there is no AutoMapper).
-
-4. **Declare capabilities** — add a `ProviderDescriptor : IProviderDescriptor` class to the assembly's root namespace (protocol, display name, capabilities). Startup cross-checks the declaration against your reader classes. There is no portal step: the operator dialog's protocol select reads the `providerCapabilities` query.
-
-5. **Wire the build** — add the project to `TrackHub.Router.slnx` and a `ProjectReference` in `src/Infrastructure/Common/Common.csproj`. That reference is what puts your DLL in the Web and SyncWorker output.
-
-6. **Activate** — add the protocol name to `AppSettings:Protocols` in **both** `src/Web/appsettings.json` and `src/SyncWorker/appsettings.json`. In deployed environments this is the `AppSettings__Protocols__N` environment variable — see [Deployment and Operations](Deployment-and-Operations).
-
-7. **Tests** — add `{Protocol}DeviceReaderTests` and `{Protocol}PositionReaderTests` in `tests/Intfrastructure.UnitTests`, deriving from `DeviceReaderTestsBase<T>` / `PositionReaderTestsBase<T>` (mocks for `ICredentialHttpClientFactory`, `IHttpClientService` and `IProviderSessionStore` are provided). Cover happy-path mapping, empty results, provider-error payloads (which must throw), and — if you cache sessions — the re-login-and-retry path. A registration case in `ProtocolRegistrationExtensionsTests` pins the keyed wiring; `EveryProtocolTypeValue_IsEitherRegistrableOrReserved` fails automatically if the enum value has neither an assembly nor a reserved placeholder.
-
-8. **Verify** — `dotnet build TrackHub.Router.slnx && dotnet test TrackHub.Router.slnx`, then start the Web project; startup throws if any alignment point is off. Finally, create an operator with the new protocol and use **Ping** and **Sync now** in the portal against a live account.
-
-> **No Security or Manager permission work is needed.** Provider calls go outward with the operator's credential, not through the service-client grant system.
+> **No Security permission work is needed.** Provider calls go outward with the operator's credential, not through the service-client grant system.
 
 ---
 
 ## 5. Runtime behaviour you inherit
 
-Nothing here needs building — it comes with the pipeline:
-
-- **Concurrency** — accounts sync concurrently under the global operator gate (`AppSettings:MaxConcurrentOperatorSyncs`, default 10). Two same-protocol operators in one scope get separate reader and `HttpClientService` instances.
-- **Failure handling** — a thrown provider error produces a FAILED sync run carrying your message, a `GpsOperatorPositionSyncFailed` alert, and exponential backoff (1 → 30 min) until the first success.
-- **Device catalog cache** — 60 s (`AppSettings:DeviceCatalogCacheSeconds`), invalidated by device sync, so `GetDevicesAsync` is not called every position cycle.
+- **Concurrency** — accounts sync concurrently under the global operator gate (`AppSettings:MaxConcurrentOperatorSyncs`, default 10); two same-protocol operators get separate reader and `HttpClientService` instances.
+- **Polling limit** — the position loop skips an operator polled within `MinPositionIntervalSeconds`.
+- **Failure handling** — a thrown error produces a FAILED sync run carrying your message, a `GpsOperatorPositionSyncFailed` alert, and backoff (1 → 30 min) until the first success.
+- **Device catalog cache** — 60 s (`AppSettings:DeviceCatalogCacheSeconds`), invalidated by device sync.
 - **Health** — every ping and device-sync attempt records a HEALTHY/OFFLINE observation.
-- **Rate limiting and authorization** — manual sync and ping are authorized and rate-limited at the command layer (`Resources.Credentials` / `Actions.Custom`); your reader never checks callers.
-- **HTTP hardening** — the shared named client disables auto-redirect (an operator-configured base URL cannot 302 the Router inward) and enforces the 30 s timeout.
+- **Authorization and rate limiting** — handled at the command layer; your reader never checks callers.
 
 ---
 
@@ -187,6 +193,6 @@ Nothing here needs building — it comes with the pipeline:
 
 When the provider lands:
 
-- update the supported-protocols table on [Router](Router);
-- update `system-context/architecture.md` if you introduced a new pattern;
+- update the provider table on [Router](Router) and in `TrackHubRouter/README.en.md` / `README.es.md`;
+- record any assumption not verified against a live account in `system-context/findings.md`;
 - regenerate the machine-generated catalogs with `tools/Tools.McpExtractor`.

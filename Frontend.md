@@ -1,8 +1,8 @@
 # Frontend
 
-The TrackHub portal is a **React 19 + TypeScript 7** single-page application built with **Vite 8** and tested with **Vitest 4**. It is served as static files by nginx and talks to every backend service directly.
+The TrackHub portal (`TrackHub.Portal/`) is a **React 19 + TypeScript 7** single-page application built with **Vite 8** and tested with **Vitest 5** and a **Playwright** end-to-end suite (`e2e/`). It is served as static files by nginx and talks to every backend service directly.
 
-`npm run typecheck && npm test && npm run build` is the gate. `tsc` is the TypeScript lint gate — `typescript-eslint` is disabled until it supports TypeScript 7.
+`npm run typecheck && npm test && npm run build` is the gate. `tsc` is the TypeScript lint gate — `typescript-eslint` is installed but disabled until it supports TypeScript 7.
 
 Related pages: [Technology](Technology) · [Inter-Service Communication](Inter-Service-Communication)
 
@@ -21,7 +21,7 @@ graph TB
             trips["Trip Manager<br/><i>Dispatch board</i>"]
             geofence["Geofence Manager<br/><i>Polygons + circles</i>"]
             reports["Reports<br/><i>Preview + Excel/PDF</i>"]
-            admin["Account Management<br/><i>Users, units, documents, drivers, alerts</i>"]
+            admin["Account Management<br/><i>Users, groups, units, staff, documents, alerts</i>"]
             sysadmin["System Administration<br/><i>Accounts, clients, features</i>"]
             status["Status<br/><i>public</i>"]
             profile["Profile"]
@@ -67,23 +67,24 @@ The shared core lives in `src/api/core/`:
 
 Rules that matter:
 
-- **Values travel as GraphQL variables ONLY.** The old `formatValue` interpolation and escaping is gone; never build a document by string concatenation.
+- **Values travel as GraphQL variables ONLY.** Never build a document by string concatenation.
 - **Partial success is tolerated** — errors alongside usable data do not discard the data.
 - Global `QueryCache` / `MutationCache` `onError` routes failures to the toast; **mutations are never retried**.
 - A query may set `meta: { silent: true }` to opt out of the global error toast. Used by surfaces that *display* failure as their content — so the status page does not fire a toast every 60 s while calmly reporting an outage.
 
-### Two sanctioned exceptions
+### Sanctioned anonymous calls
 
-Both live in `src/api/`, are reached only through `src/queries/platformStatus.ts`, and are documented in their own file headers. The public status page must work with **no token at all**:
+The public pages must work with **no token at all**. Each anonymous call lives in `src/api/` and documents itself in its file header:
 
-- `api/core/healthProbe.ts` — anonymous `fetch` of each service's `/health`
-- `getVisibleAnnouncements` — anonymous `axios` GET that returns `[]` instead of throwing, so a Manager outage removes the banner rather than the page
+- `api/core/healthProbe.ts` — anonymous `fetch` of each service's `/health` (status page)
+- `getVisibleAnnouncements` (`api/manager/platformStatus.ts`) — anonymous GET that returns `[]` instead of throwing, so a Manager outage removes the banner rather than the page
+- `api/tripManagement/publicTrips.ts` — the anonymous public trip-tracking read (`/track`)
 
 ---
 
 ## Schema contract and codegen
 
-The [contract test suite](Testing-Strategy) exports each producer's SDL to `TrackHub/schemas/<service>.graphql`. Then:
+The [contract test suite](Testing-Strategy) exports each producer's SDL to `TrackHub.Portal/schemas/<service>.graphql`. Then:
 
 ```bash
 npm run codegen
@@ -97,7 +98,7 @@ The workflow after any backend GraphQL change is therefore:
 2. run `npm run codegen`;
 3. run `npm run typecheck && npm test && npm run build`.
 
-Reporting is REST-only (`api/BasicReports`), and the Manager documents REST base is `~/documents` — **no `api/` prefix**.
+Reporting is REST-only (`api/BasicReports`). Two REST bases have **no `api/` prefix**: Manager documents (`~/documents`) and TripManagement public tracking (`~/public/trips/{publicLinkGrantId}`).
 
 ---
 
@@ -107,8 +108,6 @@ Reporting is REST-only (`api/BasicReports`), and the Manager documents REST base
 
 - The vendored Argon layer (`components`, `controls`, `theme`) exports **real prop types**. Import and use them directly — never re-introduce local prop-slice interfaces or `as unknown as` boundary casts at call sites. If a control genuinely lacks a prop you must pass, widen the **control's** exported prop type.
 - Argon theme extensions are a single MUI module augmentation in `src/types/mui-theme.d.ts` (boxShadows, borders, functions, palette groups, `typography.size`, `text.main`), consumed directly by the styled `*Root` files — not by structural helper types.
-- No `as unknown as` boundary casts remain in hand-written code. The survivors are codegen output, dynamic palette and i18n-key lookups, and documented data-shape casts.
-- Evaluated and deferred: `noUncheckedIndexedAccess` (139 errors, mostly in vendored interiors) and `exactOptionalPropertyTypes` (73).
 
 ### The env define shim is permanent
 
@@ -124,10 +123,10 @@ English and Spanish, through i18next. **Keys are compile-checked** (`src/types/i
 
 ## Contextual help
 
-**User documentation lives in this repository**, not in the wiki:
+**User documentation lives with the portal**, not in the wiki:
 
 ```
-TrackHub/public/help/{en,es}/<topic-id>.md
+TrackHub.Portal/public/help/{en,es}/<topic-id>.md
 ```
 
 One GitHub-flavoured Markdown topic per screen or feature, with YAML frontmatter carrying `screens:` (route-key mapping), `category`, `related` and an optional `featureKey`. It ships as static assets with each portal build, so what a user reads always matches the screens in front of them.
@@ -167,19 +166,19 @@ Three things make that work:
 2. every service maps an anonymous `UseHealthChecks("/health")`;
 3. **`UseCors` runs before it**, so the portal origin can probe each service cross-origin with no token.
 
-> That CORS-before-health ordering is **load-bearing**. AuthorityServer originally had it inverted, which made the Sign-in tile permanently unreadable.
+> That CORS-before-health ordering is **load-bearing** — inverted, the service's tile is permanently unreadable.
 
 If nginx or the frontend itself is down, nothing can self-report. That is accepted.
 
 ### Build stamp
 
-`src/constants/appVersion.ts` exposes the portal's own version — `package.json` "version" plus the moment `vite build` ran, both statically replaced by `vite.config.ts` `define`. It is rendered in the shell footer (`v1.1.0`) and on `/status` (`v1.1.0 · 2026-07-28 14:32 UTC`).
+`src/constants/appVersion.ts` exposes the portal's own version — `package.json` "version" plus the moment `vite build` ran, both statically replaced by `vite.config.ts` `define`. It is rendered in the shell footer (`v1.2.0`) and on `/status` (`v1.2.0 · <build time> UTC`).
 
 The portal is the **only** component that reports a version. It ships as static files copied into a shared volume, so its Docker image tag says nothing about what a given browser actually loaded; the backend services are identified by their image tags instead. The build *timestamp* is what makes two builds of the same version distinguishable, which is the practical case when verifying a deployment or a rollback. See [Deployment and Operations](Deployment-and-Operations#updates-and-rollback).
 
 ### Route gating
 
-`RouteDefinition.public` marks a route reachable by every principal type. Omitting `principalTypes` **defaults to `[User]`**, so "public" had to be explicit — without the flag, a Driver or public-link principal was redirected to `/dashboard`, which is itself `User`-only, and the two bounced forever. `App.tsx`'s `routeAllowed` and the Sidenav filter both honour it.
+`RouteDefinition.public` marks a route reachable by every principal type. Omitting `principalTypes` **defaults to `[User]`**, so "public" must be explicit — without the flag a `Staff` or public-link principal would be redirected to `/dashboard`, which is itself `User`-only, and bounce forever. `App.tsx`'s `routeAllowed` and the Sidenav filter both honour it. The public routes are `/status` and `/track` (anonymous trip tracking).
 
 ### Three tiers on one page
 
